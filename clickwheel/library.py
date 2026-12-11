@@ -176,7 +176,10 @@ def write_album_metadata(
 def _write_flac_metadata(
     path: Path, art: bytes | None, year: int | None
 ) -> tuple[bool, bool]:
+    from io import BytesIO
+
     from mutagen.flac import Picture
+    from PIL import Image, UnidentifiedImageError
 
     flac = FLAC(str(path))
     art_done = year_done = False
@@ -186,6 +189,14 @@ def _write_flac_metadata(
         pic.mime = "image/png" if art[:8] == _PNG_MAGIC else "image/jpeg"
         pic.desc = "Cover"
         pic.data = art
+        # FLAC stores the cover's size in the picture block, and the scanner
+        # reads it from there, so fill it in. Leave it unset for an image
+        # Pillow can't read rather than failing the write.
+        try:
+            with Image.open(BytesIO(art)) as image:
+                pic.width, pic.height = image.size
+        except UnidentifiedImageError:
+            pass
         flac.add_picture(pic)
         art_done = True
     if year:

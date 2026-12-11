@@ -209,17 +209,24 @@ def _empty_flac(path: Path) -> None:
 
 
 def test_write_album_metadata_flac(tmp_path):
+    from io import BytesIO
+
     from mutagen.flac import FLAC
+    from PIL import Image
+
+    cover = BytesIO()
+    Image.new("RGB", (3, 2)).save(cover, "JPEG")
 
     f = tmp_path / "track.flac"
     _empty_flac(f)
-    art_done, year_done = write_album_metadata(f, art=_TINY_JPEG, year=1985)
+    art_done, year_done = write_album_metadata(f, art=cover.getvalue(), year=1985)
     assert art_done and year_done
 
     flac = FLAC(str(f))
     assert len(flac.pictures) == 1
     assert flac.pictures[0].type == 3
     assert flac.pictures[0].mime == "image/jpeg"
+    assert (flac.pictures[0].width, flac.pictures[0].height) == (3, 2)
     assert flac["date"] == ["1985"]
 
 
