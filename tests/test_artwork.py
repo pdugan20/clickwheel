@@ -194,6 +194,21 @@ def test_write_album_metadata_skips_existing_art(tmp_path):
     assert year_done is True
 
 
+def _jpeg_header(width: int, height: int) -> bytes:
+    """Just enough of a JPEG for its size to be read: the start-of-image
+    marker, a JFIF APP0 segment, and a baseline start-of-frame header."""
+    app0 = b"\xff\xe0" + (16).to_bytes(2, "big") + b"JFIF\x00" + bytes(9)
+    sof0 = (
+        b"\xff\xc0"
+        + (11).to_bytes(2, "big")
+        + b"\x08"  # sample precision
+        + height.to_bytes(2, "big")
+        + width.to_bytes(2, "big")
+        + b"\x01\x01\x11\x00"  # one component
+    )
+    return b"\xff\xd8" + app0 + sof0
+
+
 def _empty_flac(path: Path) -> None:
     """Write a minimal valid FLAC: the stream marker plus a STREAMINFO block
     (44.1 kHz, stereo, 16-bit, no audio frames)."""
@@ -209,17 +224,11 @@ def _empty_flac(path: Path) -> None:
 
 
 def test_write_album_metadata_flac(tmp_path):
-    from io import BytesIO
-
     from mutagen.flac import FLAC
-    from PIL import Image
-
-    cover = BytesIO()
-    Image.new("RGB", (3, 2)).save(cover, "JPEG")
 
     f = tmp_path / "track.flac"
     _empty_flac(f)
-    art_done, year_done = write_album_metadata(f, art=cover.getvalue(), year=1985)
+    art_done, year_done = write_album_metadata(f, art=_jpeg_header(3, 2), year=1985)
     assert art_done and year_done
 
     flac = FLAC(str(f))

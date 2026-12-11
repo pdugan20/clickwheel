@@ -139,7 +139,7 @@ def _image_dimensions(data: bytes) -> dict | None:
 
     # JPEG
     if data[:2] == b"\xff\xd8":
-        return {"width": None, "height": None}  # JPEG needs full parse, mark as present
+        return _jpeg_dimensions(data) or {"width": None, "height": None}
 
     # PNG
     if data[:8] == b"\x89PNG\r\n\x1a\n":
@@ -149,6 +149,25 @@ def _image_dimensions(data: bytes) -> dict | None:
             return {"width": width, "height": height}
 
     return {"width": None, "height": None}
+
+
+def _jpeg_dimensions(data: bytes) -> dict | None:
+    """Read a JPEG's size from its start-of-frame header, walking the
+    marker segments that come before it. Returns None if the header
+    can't be found."""
+    offset = 2  # skip the start-of-image marker
+    while offset + 9 <= len(data):
+        if data[offset] != 0xFF:
+            return None
+        marker = data[offset + 1]
+        # C0-CF are start-of-frame markers, except C4 (DHT), C8 (JPG) and CC (DAC)
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            height = int.from_bytes(data[offset + 5 : offset + 7], "big")
+            width = int.from_bytes(data[offset + 7 : offset + 9], "big")
+            return {"width": width, "height": height}
+        segment_length = int.from_bytes(data[offset + 2 : offset + 4], "big")
+        offset += 2 + segment_length
+    return None
 
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -176,10 +195,7 @@ def write_album_metadata(
 def _write_flac_metadata(
     path: Path, art: bytes | None, year: int | None
 ) -> tuple[bool, bool]:
-    from io import BytesIO
-
     from mutagen.flac import Picture
-    from PIL import Image, UnidentifiedImageError
 
     flac = FLAC(str(path))
     art_done = year_done = False
@@ -190,13 +206,10 @@ def _write_flac_metadata(
         pic.desc = "Cover"
         pic.data = art
         # FLAC stores the cover's size in the picture block, and the scanner
-        # reads it from there, so fill it in. Leave it unset for an image
-        # Pillow can't read rather than failing the write.
-        try:
-            with Image.open(BytesIO(art)) as image:
-                pic.width, pic.height = image.size
-        except UnidentifiedImageError:
-            pass
+        # reads it from there, so fill it in when the image header gives it.
+        size = _image_dimensions(art)
+        if size and size["width"]:
+            pic.width, pic.height = size["width"], size["height"]
         flac.add_picture(pic)
         art_done = True
     if year:
