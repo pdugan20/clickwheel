@@ -160,15 +160,40 @@ def write_album_metadata(
     """Embed front-cover `art` (only when the file has none) and/or set the
     release `year` on a track, in place.
 
-    Returns (art_embedded, year_set). MP3 and MP4/M4A are supported; other
-    formats are skipped and return (False, False).
+    Returns (art_embedded, year_set). MP3, MP4/M4A and FLAC are supported;
+    other formats are skipped and return (False, False).
     """
     suffix = path.suffix.lower()
     if suffix == ".mp3":
         return _write_mp3_metadata(path, art, year)
     if suffix in (".m4a", ".aac", ".mp4"):
         return _write_mp4_metadata(path, art, year)
+    if suffix == ".flac":
+        return _write_flac_metadata(path, art, year)
     return (False, False)
+
+
+def _write_flac_metadata(
+    path: Path, art: bytes | None, year: int | None
+) -> tuple[bool, bool]:
+    from mutagen.flac import Picture
+
+    flac = FLAC(str(path))
+    art_done = year_done = False
+    if art and not flac.pictures:
+        pic = Picture()
+        pic.type = 3  # front cover
+        pic.mime = "image/png" if art[:8] == _PNG_MAGIC else "image/jpeg"
+        pic.desc = "Cover"
+        pic.data = art
+        flac.add_picture(pic)
+        art_done = True
+    if year:
+        flac["date"] = [str(year)]
+        year_done = True
+    if art_done or year_done:
+        flac.save()
+    return (art_done, year_done)
 
 
 def _write_mp3_metadata(

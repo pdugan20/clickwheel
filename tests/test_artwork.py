@@ -194,6 +194,47 @@ def test_write_album_metadata_skips_existing_art(tmp_path):
     assert year_done is True
 
 
+def _empty_flac(path: Path) -> None:
+    """Write a minimal valid FLAC: the stream marker plus a STREAMINFO block
+    (44.1 kHz, stereo, 16-bit, no audio frames)."""
+    streaminfo = (
+        (4096).to_bytes(2, "big")  # min block size
+        + (4096).to_bytes(2, "big")  # max block size
+        + bytes(6)  # min/max frame size (unknown)
+        + ((44100 << 44) | (1 << 41) | (15 << 36)).to_bytes(8, "big")
+        + bytes(16)  # MD5 of audio data
+    )
+    header = bytes([0x80]) + len(streaminfo).to_bytes(3, "big")  # last block
+    path.write_bytes(b"fLaC" + header + streaminfo)
+
+
+def test_write_album_metadata_flac(tmp_path):
+    from mutagen.flac import FLAC
+
+    f = tmp_path / "track.flac"
+    _empty_flac(f)
+    art_done, year_done = write_album_metadata(f, art=_TINY_JPEG, year=1985)
+    assert art_done and year_done
+
+    flac = FLAC(str(f))
+    assert len(flac.pictures) == 1
+    assert flac.pictures[0].type == 3
+    assert flac.pictures[0].mime == "image/jpeg"
+    assert flac["date"] == ["1985"]
+
+
+def test_write_album_metadata_flac_skips_existing_art(tmp_path):
+    from mutagen.flac import FLAC
+
+    f = tmp_path / "track.flac"
+    _empty_flac(f)
+    write_album_metadata(f, art=_TINY_JPEG, year=1985)
+    art_done, year_done = write_album_metadata(f, art=_TINY_JPEG, year=1990)
+    assert art_done is False
+    assert year_done is True
+    assert len(FLAC(str(f)).pictures) == 1
+
+
 def test_write_album_metadata_skips_unknown_format(tmp_path):
     f = tmp_path / "track.wav"
     f.write_bytes(b"")
