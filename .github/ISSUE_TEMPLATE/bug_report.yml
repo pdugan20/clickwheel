@@ -15,7 +15,7 @@ body:
       label: Steps to reproduce
       placeholder: |
         1. clickwheel scan
-        2. clickwheel fix --artist "..."
+        2. clickwheel fix "Nirvana"
   - type: input
     id: clickwheel-version
     attributes:
