@@ -139,7 +139,7 @@ def _image_dimensions(data: bytes) -> dict | None:
 
     # JPEG
     if data[:2] == b"\xff\xd8":
-        return {"width": None, "height": None}  # JPEG needs full parse, mark as present
+        return _jpeg_dimensions(data) or {"width": None, "height": None}
 
     # PNG
     if data[:8] == b"\x89PNG\r\n\x1a\n":
@@ -151,6 +151,28 @@ def _image_dimensions(data: bytes) -> dict | None:
     return {"width": None, "height": None}
 
 
+def _jpeg_dimensions(data: bytes) -> dict | None:
+    """Read a JPEG's size from its start-of-frame header, walking the
+    marker segments that come before it. Returns None if the header
+    can't be found."""
+    offset = 2  # skip the start-of-image marker
+    while offset + 9 <= len(data):
+        if data[offset] != 0xFF:
+            return None
+        if data[offset + 1] == 0xFF:  # fill byte before a marker
+            offset += 1
+            continue
+        marker = data[offset + 1]
+        # C0-CF are start-of-frame markers, except C4 (DHT), C8 (JPG) and CC (DAC)
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            height = int.from_bytes(data[offset + 5 : offset + 7], "big")
+            width = int.from_bytes(data[offset + 7 : offset + 9], "big")
+            return {"width": width, "height": height}
+        segment_length = int.from_bytes(data[offset + 2 : offset + 4], "big")
+        offset += 2 + segment_length
+    return None
+
+
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
@@ -160,15 +182,45 @@ def write_album_metadata(
     """Embed front-cover `art` (only when the file has none) and/or set the
     release `year` on a track, in place.
 
-    Returns (art_embedded, year_set). MP3 and MP4/M4A are supported; other
-    formats are skipped and return (False, False).
+    Returns (art_embedded, year_set). MP3, MP4/M4A and FLAC are supported;
+    other formats are skipped and return (False, False).
     """
     suffix = path.suffix.lower()
     if suffix == ".mp3":
         return _write_mp3_metadata(path, art, year)
     if suffix in (".m4a", ".aac", ".mp4"):
         return _write_mp4_metadata(path, art, year)
+    if suffix == ".flac":
+        return _write_flac_metadata(path, art, year)
     return (False, False)
+
+
+def _write_flac_metadata(
+    path: Path, art: bytes | None, year: int | None
+) -> tuple[bool, bool]:
+    from mutagen.flac import Picture
+
+    flac = FLAC(str(path))
+    art_done = year_done = False
+    if art and not flac.pictures:
+        pic = Picture()
+        pic.type = 3  # front cover
+        pic.mime = "image/png" if art[:8] == _PNG_MAGIC else "image/jpeg"
+        pic.desc = "Cover"
+        pic.data = art
+        # FLAC stores the cover's size in the picture block, and the scanner
+        # reads it from there, so fill it in when the image header gives it.
+        size = _image_dimensions(art)
+        if size and size["width"]:
+            pic.width, pic.height = size["width"], size["height"]
+        flac.add_picture(pic)
+        art_done = True
+    if year:
+        flac["date"] = [str(year)]
+        year_done = True
+    if art_done or year_done:
+        flac.save()
+    return (art_done, year_done)
 
 
 def _write_mp3_metadata(
