@@ -398,6 +398,7 @@ class ArtworkResult:
     years_set: int = 0  # track count
     unmatched: list[str] = field(default_factory=list)
     art_fetch_failed: list[str] = field(default_factory=list)
+    write_failed: list[str] = field(default_factory=list)  # file paths
     albums_skipped_complete: int = 0  # already had art + year, no MB call
     cache_hits: int = 0  # served from mb_matches, no MB call
     cache_misses: int = 0  # actually hit MusicBrainz
@@ -838,6 +839,8 @@ def apply_cloud_artwork(
     """
     from collections import defaultdict
 
+    from mutagen import MutagenError
+
     from clickwheel import artwork
     from clickwheel.library import find_audio_files, write_album_metadata
 
@@ -910,9 +913,13 @@ def apply_cloud_artwork(
             # library reorganization, SMB hiccups). Skip the write
             # rather than aborting the whole pass. `OSError` covers
             # `FileNotFoundError` and any SMB/network filesystem error.
+            # mutagen wraps I/O failures (e.g. a read-only file on an
+            # SMB share) in MutagenError, which is not an OSError, so
+            # catch both: one unwritable file must not abort the pass.
             try:
                 art_done, year_done = write_album_metadata(p, art=art, year=match_year)
-            except OSError:
+            except (OSError, MutagenError):
+                result.write_failed.append(str(p))
                 continue
             result.art_embedded += int(art_done)
             result.years_set += int(year_done)
