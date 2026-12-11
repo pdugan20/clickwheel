@@ -5,6 +5,7 @@ server here; the upload/connect codepaths are exercised manually.
 
 from __future__ import annotations
 
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -621,6 +622,53 @@ def test_pull_playlist_reports_unmatched(
     assert result.unmatched == 1
     assert result.unmatched_details[0]["reason"] == "not_in_clickwheel_index"
     assert result.unmatched_details[0]["title"] == "ghost"
+
+
+@pytest.mark.parametrize(
+    ("indexed_form", "plex_form"), [("NFD", "NFC"), ("NFC", "NFD")]
+)
+def test_pull_playlist_matches_across_unicode_normalization(
+    tmp_db, sample_track, monkeypatch, _plexapi_stub, tmp_path, indexed_form, plex_form
+):
+    """The same accented name can be spelled two ways in Unicode: "é" as
+    one code point (NFC) or as "e" plus a combining accent (NFD). Plex
+    reports NFC while a macOS/SMB scan indexes NFD, so an exact path
+    lookup misses. The track must still match, and the playlist must
+    store the path as it appears in the index."""
+    path = "/music/Sinéad O'Connor/I Do Not Want/01 Feel So Different.flac"
+    indexed_path = unicodedata.normalize(indexed_form, path)
+    plex_path = unicodedata.normalize(plex_form, path)
+    assert indexed_path != plex_path
+
+    tmp_db.upsert_track({**sample_track, "path": indexed_path})
+    tmp_db.commit()
+    cfg = Config(
+        music_dir=tmp_path / "m",
+        project_dir=tmp_path,
+        plex_enabled=True,
+        plex_url="http://example.invalid:32400",
+        plex_token="t",
+        plex_library_name="Music",
+    )
+    server = _StubServerWithPlaylists(
+        [_StubSection("Music", "artist")],
+        [_StubPlexPlaylist("Accents", [_make_audio_track(plex_path)])],
+    )
+    monkeypatch.setattr(_plex, "connect", lambda url, token: server)
+
+    result = pull_playlist_from_plex(cfg, tmp_db, "Accents")
+    assert result.matched == 1
+    assert result.unmatched == 0
+    saved = [
+        r["path"]
+        for r in tmp_db.conn.execute(
+            "SELECT t.path FROM tracks t "
+            "JOIN playlist_tracks pt ON t.id = pt.track_id "
+            "JOIN playlists p ON pt.playlist_id = p.id "
+            "WHERE p.name = 'Accents'"
+        )
+    ]
+    assert saved == [indexed_path]
 
 
 def test_pull_playlist_refuses_smart_by_default(

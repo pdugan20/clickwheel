@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import shutil
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2441,15 +2442,28 @@ def pull_playlist_from_plex(
         except _plex.PlexConfigInvalidError as exc:
             raise PlexNotConfiguredError(str(exc)) from exc
 
-        row = db.conn.execute(
-            "SELECT 1 FROM tracks WHERE path = ?", (local_path,)
-        ).fetchone()
-        if row is None:
+        # Plex reports paths NFC-normalized, but macOS (notably over SMB)
+        # hands the scanner NFD-decomposed names, so "Sinéad" can differ
+        # byte-for-byte between the two. Try each Unicode form.
+        found: str | None = None
+        for candidate in dict.fromkeys(
+            (
+                local_path,
+                unicodedata.normalize("NFD", local_path),
+                unicodedata.normalize("NFC", local_path),
+            )
+        ):
+            if db.conn.execute(
+                "SELECT 1 FROM tracks WHERE path = ?", (candidate,)
+            ).fetchone():
+                found = candidate
+                break
+        if found is None:
             unmatched.append(
                 {**pt, "local_path": local_path, "reason": "not_in_clickwheel_index"}
             )
             continue
-        matched_paths.append(local_path)
+        matched_paths.append(found)
 
     description = getattr(target, "summary", "") or ""
     db.save_playlist(name, matched_paths, description or None)
