@@ -260,7 +260,11 @@ def write_ipod_db(
         new_track_infos.append(ti)
         new_locations.add(ti.location)
         if track.get("path"):
-            pc_file_paths[ti.track_id] = track["path"]
+            # Keyed by dbid: write_itunesdb's artwork step matches tracks
+            # to source files by dbid. track_id is still 0 here, so keying
+            # by it put every new track on key 0, which the artwork step
+            # drops, and no artwork was ever generated.
+            pc_file_paths[ti.dbid] = track["path"]
         triple = (
             (track.get("artist") or ""),
             (track.get("album") or ""),
@@ -273,6 +277,21 @@ def write_ipod_db(
     existing_playlists: list[dict] = []
 
     remove_locs = remove_track_locations or set()
+
+    # Source files for the playlist tracks, so tracks already on the iPod
+    # without artwork (e.g. copied before artwork worked) get it filled
+    # in when their playlist is synced again.
+    spec_triple_to_path: dict[tuple[str, str, str], str] = {}
+    for spec in playlist_specs or []:
+        for ct in spec.tracks:
+            if ct.get("path"):
+                spec_triple_to_path[
+                    (
+                        (ct.get("artist") or ""),
+                        (ct.get("album") or ""),
+                        (ct.get("title") or ""),
+                    )
+                ] = ct["path"]
 
     if not full_replace:
         try:
@@ -295,6 +314,8 @@ def write_ipod_db(
                     (ti.title or ""),
                 )
                 existing_triple_to_dbid[triple] = ti.dbid
+                if not ti.mhii_link and ti.dbid and triple in spec_triple_to_path:
+                    pc_file_paths[ti.dbid] = spec_triple_to_path[triple]
                 tid = t.get("trackID")
                 if tid is not None and ti.dbid:
                     track_id_to_dbid[tid] = ti.dbid

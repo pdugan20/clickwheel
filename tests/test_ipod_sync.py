@@ -261,6 +261,85 @@ def test_write_ipod_db_no_tracks_at_all(tmp_path, monkeypatch):
     assert not called  # didn't bother calling write_itunesdb
 
 
+def _capture_write_itunesdb(monkeypatch, existing: list[dict]) -> list[dict]:
+    """Stub the iPod read/write boundary. Returns the list that collects
+    each write_itunesdb call's tracks and pc_file_paths."""
+    calls: list[dict] = []
+
+    def fake_write_itunesdb(ipod_path, tracks, **kwargs):
+        calls.append({"tracks": list(tracks), **kwargs})
+        return True
+
+    monkeypatch.setattr(
+        "clickwheel.ipod.read_ipod", lambda mount: {"mhlt": existing}, raising=True
+    )
+    monkeypatch.setattr(sync_module, "write_itunesdb", fake_write_itunesdb)
+    return calls
+
+
+def test_write_ipod_db_keys_art_paths_by_dbid(tmp_path, monkeypatch):
+    """REGRESSION: the artwork step looks up each track's source file by
+    dbid. Keying by track_id (still 0 for new tracks) put every new track
+    on key 0, which the artwork step drops, so no artwork was ever
+    generated."""
+    calls = _capture_write_itunesdb(monkeypatch, existing=[])
+    new_tracks = [
+        (
+            {"path": f"/music/A/0{i}.mp3", "title": f"T{i}", "format": "mp3"},
+            f"F00/0{i}.mp3",
+        )
+        for i in (1, 2)
+    ]
+
+    assert sync_module.write_ipod_db(tmp_path, new_tracks) is True
+
+    written = calls[0]["tracks"]
+    paths = calls[0]["pc_file_paths"]
+    assert all(t.dbid > 0 for t in written)
+    assert paths == {
+        next(t.dbid for t in written if t.title == "T1"): "/music/A/01.mp3",
+        next(t.dbid for t in written if t.title == "T2"): "/music/A/02.mp3",
+    }
+
+
+def test_write_ipod_db_backfills_art_for_playlist_tracks(tmp_path, monkeypatch):
+    """Tracks already on the iPod without artwork get their source file
+    passed to the artwork step when their playlist is synced. Tracks that
+    already have art, or aren't in the playlist, are left alone."""
+    from clickwheel.actions import IpodPlaylistSpec
+
+    def existing(title: str, dbid: int, mhii_link: int) -> dict:
+        return {
+            "title": title,
+            "artist": "Artist",
+            "album": "Album",
+            "location": f":iPod_Control:Music:F00:{dbid}.mp3",
+            "filetype": "mp3",
+            "dbid": dbid,
+            "mhiiLink": mhii_link,
+        }
+
+    calls = _capture_write_itunesdb(
+        monkeypatch,
+        existing=[
+            existing("No Art", 0x1111, 0),
+            existing("Has Art", 0x2222, 0x77),
+            existing("Not In Playlist", 0x3333, 0),
+        ],
+    )
+    spec = IpodPlaylistSpec(
+        name="Mix",
+        tracks=[
+            {"artist": "Artist", "album": "Album", "title": t, "path": f"/music/{t}"}
+            for t in ("No Art", "Has Art")
+        ],
+    )
+
+    assert sync_module.write_ipod_db(tmp_path, [], playlist_specs=[spec]) is True
+
+    assert calls[0]["pc_file_paths"] == {0x1111: "/music/No Art"}
+
+
 def test_action_sync_playlist_passes_existing_through(tmp_path, monkeypatch):
     """Integration: actions.sync_playlist's call into write_ipod_db hits
     the merge path (write_ipod_db default behavior). This is the exact
