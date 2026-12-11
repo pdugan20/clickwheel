@@ -251,6 +251,15 @@ def test_write_album_metadata_flac_skips_existing_art(tmp_path):
     assert len(FLAC(str(f)).pictures) == 1
 
 
+def test_image_dimensions_skips_jpeg_fill_bytes():
+    """JPEG allows extra 0xFF fill bytes before a marker."""
+    from clickwheel.library import _image_dimensions
+
+    header = _jpeg_header(3, 2)
+    padded = header[:2] + b"\xff\xff" + header[2:]
+    assert _image_dimensions(padded) == {"width": 3, "height": 2}
+
+
 def test_write_album_metadata_skips_unknown_format(tmp_path):
     f = tmp_path / "track.wav"
     f.write_bytes(b"")

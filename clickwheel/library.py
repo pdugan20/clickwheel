@@ -159,6 +159,9 @@ def _jpeg_dimensions(data: bytes) -> dict | None:
     while offset + 9 <= len(data):
         if data[offset] != 0xFF:
             return None
+        if data[offset + 1] == 0xFF:  # fill byte before a marker
+            offset += 1
+            continue
         marker = data[offset + 1]
         # C0-CF are start-of-frame markers, except C4 (DHT), C8 (JPG) and CC (DAC)
         if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
