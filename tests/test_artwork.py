@@ -194,6 +194,72 @@ def test_write_album_metadata_skips_existing_art(tmp_path):
     assert year_done is True
 
 
+def _jpeg_header(width: int, height: int) -> bytes:
+    """Just enough of a JPEG for its size to be read: the start-of-image
+    marker, a JFIF APP0 segment, and a baseline start-of-frame header."""
+    app0 = b"\xff\xe0" + (16).to_bytes(2, "big") + b"JFIF\x00" + bytes(9)
+    sof0 = (
+        b"\xff\xc0"
+        + (11).to_bytes(2, "big")
+        + b"\x08"  # sample precision
+        + height.to_bytes(2, "big")
+        + width.to_bytes(2, "big")
+        + b"\x01\x01\x11\x00"  # one component
+    )
+    return b"\xff\xd8" + app0 + sof0
+
+
+def _empty_flac(path: Path) -> None:
+    """Write a minimal valid FLAC: the stream marker plus a STREAMINFO block
+    (44.1 kHz, stereo, 16-bit, no audio frames)."""
+    streaminfo = (
+        (4096).to_bytes(2, "big")  # min block size
+        + (4096).to_bytes(2, "big")  # max block size
+        + bytes(6)  # min/max frame size (unknown)
+        + ((44100 << 44) | (1 << 41) | (15 << 36)).to_bytes(8, "big")
+        + bytes(16)  # MD5 of audio data
+    )
+    header = bytes([0x80]) + len(streaminfo).to_bytes(3, "big")  # last block
+    path.write_bytes(b"fLaC" + header + streaminfo)
+
+
+def test_write_album_metadata_flac(tmp_path):
+    from mutagen.flac import FLAC
+
+    f = tmp_path / "track.flac"
+    _empty_flac(f)
+    art_done, year_done = write_album_metadata(f, art=_jpeg_header(3, 2), year=1985)
+    assert art_done and year_done
+
+    flac = FLAC(str(f))
+    assert len(flac.pictures) == 1
+    assert flac.pictures[0].type == 3
+    assert flac.pictures[0].mime == "image/jpeg"
+    assert (flac.pictures[0].width, flac.pictures[0].height) == (3, 2)
+    assert flac["date"] == ["1985"]
+
+
+def test_write_album_metadata_flac_skips_existing_art(tmp_path):
+    from mutagen.flac import FLAC
+
+    f = tmp_path / "track.flac"
+    _empty_flac(f)
+    write_album_metadata(f, art=_TINY_JPEG, year=1985)
+    art_done, year_done = write_album_metadata(f, art=_TINY_JPEG, year=1990)
+    assert art_done is False
+    assert year_done is True
+    assert len(FLAC(str(f)).pictures) == 1
+
+
+def test_image_dimensions_skips_jpeg_fill_bytes():
+    """JPEG allows extra 0xFF fill bytes before a marker."""
+    from clickwheel.library import _image_dimensions
+
+    header = _jpeg_header(3, 2)
+    padded = header[:2] + b"\xff\xff" + header[2:]
+    assert _image_dimensions(padded) == {"width": 3, "height": 2}
+
+
 def test_write_album_metadata_skips_unknown_format(tmp_path):
     f = tmp_path / "track.wav"
     f.write_bytes(b"")
