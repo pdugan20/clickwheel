@@ -8,6 +8,7 @@ import urllib.error
 from pathlib import Path
 
 from clickwheel import actions, artwork
+from clickwheel.config import Config
 from clickwheel.db import Database
 from clickwheel.library import write_album_metadata
 
@@ -520,3 +521,199 @@ def test_apply_cloud_artwork_refresh_bypasses_cache(
     cached = tmp_db.get_mb_match("Artist", "Stale Album")
     assert cached["mbid"] == "mb-fresh"
     assert cached["year"] == 2024
+
+
+# ---------------------------------------------------------------------------
+# apply_cloud_artwork: Plex fallback
+# ---------------------------------------------------------------------------
+
+_PLEX_ART = b"plex-cover"
+
+
+def _plex_cfg(tmp_path: Path, *, enabled: bool = True) -> Config:
+    return Config(
+        music_dir=tmp_path,
+        project_dir=tmp_path,
+        plex_enabled=enabled,
+        plex_url="http://example.invalid:32400",
+        plex_token="t",
+        plex_library_name="Music",
+    )
+
+
+def _plex_fallback_setup(
+    tmp_path, monkeypatch, mb_matches, plex_lookup, *, files_have_art=False
+):
+    """One single-track album folder per key of `mb_matches`, whose value is
+    the MusicBrainz result for it (mbid "no-cover" has no Cover Art Archive
+    image). `plex_lookup` stands in for plex.album_art_and_year_for_file.
+    Pass files_have_art=True to make the writer report existing art.
+
+    Returns (writes, connects, lookups): what each album was written with,
+    the Plex connection attempts, and the albums looked up in Plex."""
+    tracks = []
+    for album in mb_matches:
+        (tmp_path / album).mkdir()
+        (tmp_path / album / "01.mp3").write_bytes(b"")
+        tracks.append(tmp_path / album / "01.mp3")
+
+    monkeypatch.setattr("clickwheel.library.find_audio_files", lambda target: tracks)
+    monkeypatch.setattr(
+        "clickwheel.actions.scan_file",
+        lambda path: {
+            "artist": "Artist",
+            "album_artist": "Artist",
+            "album": Path(path).parent.name,
+            "title": "Song",
+        },
+    )
+    monkeypatch.setattr("clickwheel.actions.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "clickwheel.artwork.lookup_release_group",
+        lambda artist, album, **_kw: mb_matches[album],
+    )
+    monkeypatch.setattr(
+        "clickwheel.artwork.fetch_front_cover",
+        lambda mbid, **_kw: None if mbid == "no-cover" else _TINY_JPEG,
+    )
+
+    connects: list[object] = []
+    lookups: list[str] = []
+
+    def fake_connect(cfg):
+        connects.append(cfg)
+        return object()
+
+    def recording_lookup(server, section, plex_path, title):
+        lookups.append(Path(plex_path).parent.name)
+        return plex_lookup(plex_path)
+
+    monkeypatch.setattr("clickwheel.actions._connect_plex", fake_connect)
+    monkeypatch.setattr("clickwheel.plex.find_music_section", lambda s, n: object())
+    monkeypatch.setattr("clickwheel.plex.album_art_and_year_for_file", recording_lookup)
+
+    writes: dict[str, tuple[bytes | None, int | None]] = {}
+
+    def fake_write(path, *, art, year):
+        writes[Path(path).parent.name] = (art, year)
+        return (art is not None and not files_have_art, year is not None)
+
+    monkeypatch.setattr("clickwheel.library.write_album_metadata", fake_write)
+    return writes, connects, lookups
+
+
+def test_apply_cloud_artwork_plex_fills_what_musicbrainz_lacks(
+    tmp_path, tmp_db: Database, monkeypatch
+):
+    """Plex supplies art and year for an unmatched album, only the year for
+    a match without one, and isn't asked about a complete match."""
+    writes, connects, lookups = _plex_fallback_setup(
+        tmp_path,
+        monkeypatch,
+        {
+            "Complete": artwork.AlbumMatch(mbid="mbid-1", title="Complete", year=1990),
+            "No Match": None,
+            "No Year": artwork.AlbumMatch(mbid="mbid-2", title="No Year", year=None),
+        },
+        lambda plex_path: (_PLEX_ART, 1977),
+    )
+
+    result = actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=_plex_cfg(tmp_path))
+
+    assert writes == {
+        "Complete": (_TINY_JPEG, 1990),
+        "No Match": (_PLEX_ART, 1977),
+        "No Year": (_TINY_JPEG, 1977),
+    }
+    assert lookups == ["No Match", "No Year"]
+    assert len(connects) == 1  # connected once, reused
+    assert result.plex_filled == ["Artist — No Match", "Artist — No Year"]
+    assert result.unmatched == ["Artist — No Match"]
+    assert result.plex_error is None
+
+
+def test_apply_cloud_artwork_plex_art_not_counted_when_files_have_art(
+    tmp_path, tmp_db: Database, monkeypatch
+):
+    """MusicBrainz has the year but no cover; Plex's cover is offered but the
+    file already has art, so nothing from Plex is written."""
+    writes, _, _ = _plex_fallback_setup(
+        tmp_path,
+        monkeypatch,
+        {"No Cover": artwork.AlbumMatch(mbid="no-cover", title="No Cover", year=1990)},
+        lambda plex_path: (_PLEX_ART, 1977),
+        files_have_art=True,
+    )
+
+    result = actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=_plex_cfg(tmp_path))
+
+    assert writes == {"No Cover": (_PLEX_ART, 1990)}
+    assert result.plex_filled == []
+
+
+def test_apply_cloud_artwork_plex_connection_error_disables_fallback(
+    tmp_path, tmp_db: Database, monkeypatch
+):
+    """A Plex connection failure is reported once and stops further Plex
+    attempts; the run itself carries on."""
+    writes, _, lookups = _plex_fallback_setup(
+        tmp_path,
+        monkeypatch,
+        {"A": None, "B": None},
+        lambda plex_path: (_PLEX_ART, 1977),
+    )
+    attempts: list[object] = []
+
+    def failing_connect(cfg):
+        attempts.append(cfg)
+        raise actions.PlexUnreachableError("Couldn't reach Plex")
+
+    monkeypatch.setattr("clickwheel.actions._connect_plex", failing_connect)
+
+    result = actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=_plex_cfg(tmp_path))
+
+    assert len(attempts) == 1
+    assert result.plex_error == "Couldn't reach Plex"
+    assert lookups == []
+    assert writes == {}
+    assert result.unmatched == ["Artist — A", "Artist — B"]
+
+
+def test_apply_cloud_artwork_plex_album_error_keeps_going(
+    tmp_path, tmp_db: Database, monkeypatch
+):
+    """A Plex error for one album is recorded and the next album is still
+    looked up."""
+
+    def lookup(plex_path):
+        if Path(plex_path).parent.name == "A":
+            raise RuntimeError("boom")
+        return (_PLEX_ART, 1977)
+
+    writes, _, lookups = _plex_fallback_setup(
+        tmp_path, monkeypatch, {"A": None, "B": None}, lookup
+    )
+
+    result = actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=_plex_cfg(tmp_path))
+
+    assert lookups == ["A", "B"]
+    assert result.plex_failed == ["A: boom"]
+    assert result.plex_error is None
+    assert writes == {"B": (_PLEX_ART, 1977)}
+    assert result.plex_filled == ["Artist — B"]
+
+
+def test_apply_cloud_artwork_plex_disabled_never_connects(
+    tmp_path, tmp_db: Database, monkeypatch
+):
+    writes, connects, _ = _plex_fallback_setup(
+        tmp_path, monkeypatch, {"A": None}, lambda plex_path: (_PLEX_ART, 1977)
+    )
+
+    result = actions.apply_cloud_artwork(
+        tmp_db, tmp_path, cfg=_plex_cfg(tmp_path, enabled=False)
+    )
+
+    assert connects == []
+    assert writes == {}
+    assert result.plex_filled == []

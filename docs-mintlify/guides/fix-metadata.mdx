@@ -30,7 +30,10 @@ A three-step pipeline:
 
 1. **Repair album artist**: so compilations and multi-artist albums group
    correctly.
-2. **MusicBrainz**: fetch missing cover art and release year.
+2. **MusicBrainz**: fetch missing cover art and release year. If
+   [Plex](/guides/plex) is set up, albums MusicBrainz can't match, or that
+   it has no year or cover for, fall back to the art and year Plex already
+   has. These Plex lookups aren't cached.
 3. **Last.fm**: fetch genres (needs a Last.fm API key).
 
 All three steps are index-driven (no filesystem walks for already-clean state)

@@ -259,3 +259,38 @@ def set_playlist_summary(playlist: Playlist, summary: str) -> None:
     Plex playlist. Raises plexapi's own exceptions on network/auth errors.
     """
     playlist.editSummary(summary)
+
+
+def album_art_and_year_for_file(
+    plex: PlexServer,
+    section: MusicSection,
+    plex_path: str,
+    title: str,
+) -> tuple[bytes | None, int | None]:
+    """Look up the Plex album holding the track at `plex_path` and return
+    its (cover-art bytes, year). Either may be None.
+
+    Finds the track by title and then confirms it by file path, so two
+    songs with the same name on different albums can't be confused.
+    Paths are compared in Unicode NFC form because macOS SMB mounts and
+    Plex can disagree on accented names.
+    """
+    import unicodedata
+
+    want = unicodedata.normalize("NFC", plex_path)
+    for track in section.searchTracks(title=title):
+        locs = [unicodedata.normalize("NFC", loc) for loc in (track.locations or [])]
+        if want not in locs:
+            continue
+        album = track.album()
+        year = getattr(album, "year", None)
+        if not year:
+            oaa = getattr(album, "originallyAvailableAt", None)
+            year = getattr(oaa, "year", None)
+        art = None
+        if getattr(album, "thumb", None):
+            resp = plex._session.get(album.thumbUrl, timeout=30)
+            if resp.ok and resp.content:
+                art = resp.content
+        return art, (int(year) if year else None)
+    return None, None
