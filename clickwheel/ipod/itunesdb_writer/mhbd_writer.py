@@ -63,6 +63,9 @@ import struct
 import random
 import os
 import shutil
+import tempfile
+from contextlib import nullcontext
+from pathlib import Path
 import time
 import logging
 from typing import List, Optional
@@ -558,6 +561,55 @@ def write_mhbd(
     return bytes(header) + all_datasets
 
 
+def _commit_databases(temp_path: str, itdb_path: str, staged: Optional[str]) -> None:
+    """Install staged artwork, retaining the old files until iTunesDB commits."""
+    if not staged:
+        os.replace(temp_path, itdb_path)
+        return
+
+    artwork = Path(itdb_path).parent.parent / "Artwork"
+    artwork.mkdir(exist_ok=True)
+    thumbnails = sorted(p for p in Path(staged).iterdir() if p.suffix == ".ithmb")
+    if not thumbnails or not (Path(staged) / "ArtworkDB").is_file():
+        raise OSError("Incomplete staged artwork")
+    formats = {int(path.name[1:].split("_")[0]) for path in thumbnails}
+    # Keep backups outside the auto-cleaned staging area. A second I/O
+    # failure during rollback must leave recoverable originals on disk.
+    backup = Path(tempfile.mkdtemp(dir=artwork, prefix=".previous-"))
+    changes = []
+    try:
+        for source in [*thumbnails, Path(staged) / "ArtworkDB"]:
+            dest = artwork / source.name
+            saved = backup / source.name if dest.exists() else None
+            if saved is not None:
+                os.replace(dest, saved)
+            changes.append((dest, saved))
+            os.replace(source, dest)
+        os.replace(temp_path, itdb_path)
+    except BaseException:
+        for dest, saved in reversed(changes):
+            try:
+                if saved is None:
+                    dest.unlink(missing_ok=True)
+                else:
+                    os.replace(saved, dest)
+            except OSError:
+                logger.exception("Failed to restore %s. Check backups in %s", dest, backup)
+        try:
+            backup.rmdir()  # Never recursively delete unrecovered backups.
+        except OSError:
+            logger.warning("Retained artwork backup at %s", backup)
+        raise
+
+    # A cleanup error after the commit cannot undo a successful sync.
+    shutil.rmtree(backup, ignore_errors=True)
+    try:
+        from clickwheel.ipod.artworkdb_writer.artwork_writer import _cleanup_stale_ithmb_files
+        _cleanup_stale_ithmb_files(str(artwork), formats)
+    except OSError:
+        logger.warning("Could not clean up stale thumbnails in %s", artwork)
+
+
 def write_itunesdb(
     ipod_path: str,
     tracks: List[TrackInfo],
@@ -603,6 +655,24 @@ def write_itunesdb(
     Returns:
         True if successful
     """
+    # Stage on the same filesystem so installation only requires renames.
+    # Early exits (including checksum failures) discard only the staged files.
+    control = os.path.join(ipod_path, "iPod_Control")
+    stage = (tempfile.TemporaryDirectory(dir=control, prefix=".art-", ignore_cleanup_errors=True)
+             if pc_file_paths else nullcontext(None))
+    with stage as staged:
+        return _write_itunesdb(
+            ipod_path, tracks, db_id, backup, force_checksum, firewire_id,
+            reference_itdb_path, pc_file_paths, playlists, smart_playlists,
+            capabilities, master_playlist_name, staged,
+        )
+
+
+def _write_itunesdb(
+    ipod_path, tracks, db_id, backup, force_checksum, firewire_id,
+    reference_itdb_path, pc_file_paths, playlists, smart_playlists,
+    capabilities, master_playlist_name, staged,
+) -> bool:
     from clickwheel.ipod.device_info import resolve_itdb_path, itdb_write_filename
 
     # Determine the correct database filename for this device (iTunesDB or iTunesCDB)
@@ -756,6 +826,7 @@ def write_itunesdb(
             track.dbid = generate_dbid()
 
     # --- Write ArtworkDB if PC file paths provided ---
+    staged_art = None
     if pc_file_paths:
         logger.debug("ART: pc_file_paths has %d entries, tracks has %d tracks",
                      len(pc_file_paths), len(tracks))
@@ -803,9 +874,11 @@ def write_itunesdb(
                 tracks=tracks,
                 pc_file_paths=pc_file_paths,
                 reference_artdb_path=ref_artdb_path,
+                output_dir=staged,
             )
 
             if dbid_to_imgid:
+                staged_art = staged
                 # Update mhii_link and artwork_size on tracks
                 art_count = 0
                 for track in tracks:
@@ -836,6 +909,7 @@ def write_itunesdb(
             )
         except Exception as e:
             logger.error("ART: ArtworkDB write failed: %s", e, exc_info=True)
+            return False
     else:
         logger.debug("ART: pc_file_paths is %s — skipping ArtworkDB",
                      'None' if pc_file_paths is None else 'empty dict')
@@ -1064,7 +1138,7 @@ def write_itunesdb(
             f.flush()
             os.fsync(f.fileno())
 
-        os.replace(temp_path, itdb_path)
+        _commit_databases(temp_path, itdb_path, staged_art)
 
         # Truncate the stale database file to 0 bytes if the filename changed
         # (e.g. migrating from iTunesDB → iTunesCDB or vice versa).

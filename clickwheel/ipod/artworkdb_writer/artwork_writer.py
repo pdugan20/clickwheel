@@ -439,6 +439,7 @@ def write_artworkdb(
     start_img_id: int = 100,
     reference_artdb_path: Optional[str] = None,
     artwork_formats: Optional[dict[int, tuple[int, int]]] = None,
+    output_dir: Optional[str] = None,
 ) -> dict:
     """
     Write ArtworkDB and ithmb files for an iPod.
@@ -458,6 +459,7 @@ def write_artworkdb(
                        (if None, tries to extract art from iPod copies)
         start_img_id: Starting image ID (default 100, matching iTunes behavior)
         reference_artdb_path: Path to existing ArtworkDB for copying header fields
+        output_dir: Optional staging directory. Existing art is always read from the device.
         artwork_formats: Device-specific format table {correlationID: (w,h)}.
                          If None, auto-detected from existing ArtworkDB / SysInfo.
 
@@ -466,7 +468,8 @@ def write_artworkdb(
         setting mhiiLink and artworkSize on MHIT, or empty dict if no
         artwork found
     """
-    artwork_dir = os.path.join(ipod_path, "iPod_Control", "Artwork")
+    source_dir = os.path.join(ipod_path, "iPod_Control", "Artwork")
+    artwork_dir = output_dir or source_dir
     os.makedirs(artwork_dir, exist_ok=True)
 
     # Detect device artwork formats if not explicitly provided
@@ -488,8 +491,8 @@ def write_artworkdb(
             ref_mhfd = f.read()
 
     # --- Step 0: Read existing artwork BEFORE we overwrite ithmb files ---
-    artworkdb_path = os.path.join(artwork_dir, "ArtworkDB")
-    existing_art = _read_existing_artwork(artworkdb_path, artwork_dir)
+    artworkdb_path = os.path.join(source_dir, "ArtworkDB")
+    existing_art = _read_existing_artwork(artworkdb_path, source_dir)
     if existing_art:
         logger.info(f"ART: read {len(existing_art)} existing image entries from ArtworkDB")
 
@@ -553,6 +556,11 @@ def write_artworkdb(
     for track in tracks:
         dbid = _get_track_field(track, 'dbid')
         if not dbid:
+            continue
+        # Leave existing covers for the preservation pass below. Only share
+        # newly extracted images with tracks that have no usable cover.
+        link = _get_track_field(track, 'mhii_link') or _get_track_field(track, 'mhiiLink')
+        if dbid not in track_art and link in existing_art:
             continue
         album = _get_track_field(track, 'album') or ''
         if not album:
