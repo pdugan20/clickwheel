@@ -313,6 +313,7 @@ class Diff:
     to_add: list[dict] = field(default_factory=list)
     to_remove: list[tuple[str, str, str]] = field(default_factory=list)
     unchanged: list[tuple[str, str, str]] = field(default_factory=list)
+    artwork_sources: list[dict] = field(default_factory=list)
 
     @property
     def add_size_bytes(self) -> int:
@@ -1609,38 +1610,60 @@ def list_playlist_tracks(
 # ---------------------------------------------------------------------------
 
 
-def compute_diff(cfg: Config, db: Database, playlist_name: str) -> Diff:
-    """Compute add/remove/unchanged sets between a playlist and the iPod.
+def _track_key(track: dict) -> tuple[str, str, str]:
+    return track.get("artist") or "", track.get("album") or "", track.get("title") or ""
 
-    Raises PlaylistNotFoundError, IpodNotFoundError.
-    """
+
+def compute_diff(cfg: Config, db: Database, playlist_name: str) -> Diff:
+    """Compare playlist membership and indexed cover availability with the iPod."""
     ipod_db = require_ipod(cfg)
     ipod_tracks = read_ipod_track_list(ipod_db)
-    ipod_set = {
-        (t.get("artist", ""), t.get("album", ""), t.get("title", ""))
-        for t in ipod_tracks
-    }
+    ipod_set = {_track_key(t) for t in ipod_tracks}
 
     playlist_tracks = db.get_playlist(playlist_name)
     if not playlist_tracks:
         raise PlaylistNotFoundError(f"Playlist '{playlist_name}' not found.")
 
-    playlist_set = {
-        (t["artist"] or "", t["album"] or "", t["title"] or "") for t in playlist_tracks
+    playlist_set = {_track_key(t) for t in playlist_tracks}
+    artless = {
+        _track_key(t) for t in ipod_tracks if t.get("dbid") and not t.get("mhiiLink")
     }
-
-    to_add = [
+    sources = [
         t
         for t in playlist_tracks
-        if (t["artist"] or "", t["album"] or "", t["title"] or "") not in ipod_set
+        if _track_key(t) in artless
+        and t.get("path")
+        and t.get("has_art")
+        and not t.get("missing_since")
     ]
+    if sources:
+        # Base installs and monochrome models cannot backfill thumbnails.
+        try:
+            from clickwheel.ipod.artworkdb_writer import get_artwork_formats
+        except ImportError:
+            sources = []
+        else:
+            if not get_artwork_formats(str(cfg.ipod_mount)):
+                sources = []
 
     return Diff(
         playlist=playlist_name,
-        to_add=to_add,
+        to_add=[t for t in playlist_tracks if _track_key(t) not in ipod_set],
         to_remove=sorted(ipod_set - playlist_set),
         unchanged=sorted(playlist_set & ipod_set),
+        artwork_sources=sources,
     )
+
+
+def backfill_ipod_artwork(cfg: Config, diff: Diff) -> bool:
+    """Update missing covers without copying tracks or replacing a playlist."""
+    from clickwheel.ipod.sync import write_ipod_db
+
+    if not diff.artwork_sources:
+        return True
+    ensure_library_available(cfg)
+    require_ipod(cfg)
+    return write_ipod_db(cfg.ipod_mount, [], artwork_sources=diff.artwork_sources)
 
 
 def sync_playlist(
@@ -1772,29 +1795,26 @@ def sync_playlist(
         # Map existing iPod trackIDs in the conflicting playlist back to
         # track records so we can build a (artist, album, title) list.
         track_id_to_record = {t.get("trackID"): t for t in existing_tracks}
+        # Keep the device order, but use the local record (including its
+        # source path) for overlapping tracks so they can receive artwork.
+        local: dict[tuple[str, str, str], dict] = {}
+        for record in playlist_tracks:
+            key = _track_key(record)
+            if key not in local or (
+                record.get("has_art") and not record.get("missing_since")
+            ):
+                local[key] = record
         seen: set[tuple[str, str, str]] = set()
         merged: list[dict] = []
         for tid in conflicting["item_track_ids"]:
-            t = track_id_to_record.get(tid)
-            if not t:
+            existing = track_id_to_record.get(tid)
+            if not existing:
                 continue
-            triple = (t.get("artist") or "", t.get("album") or "", t.get("title") or "")
-            if triple in seen:
-                continue
-            seen.add(triple)
-            merged.append(
-                {
-                    "artist": t.get("artist"),
-                    "album": t.get("album"),
-                    "title": t.get("title"),
-                }
-            )
-        for t in playlist_tracks:
-            triple = (t.get("artist") or "", t.get("album") or "", t.get("title") or "")
-            if triple in seen:
-                continue
-            seen.add(triple)
-            merged.append(t)
+            triple = _track_key(existing)
+            if triple not in seen:
+                seen.add(triple)
+                merged.append(local.get(triple, existing))
+        merged.extend(t for key, t in local.items() if key not in seen)
         spec = IpodPlaylistSpec(name=ipod_playlist_name, tracks=merged)
 
     db_ok = write_ipod_db(

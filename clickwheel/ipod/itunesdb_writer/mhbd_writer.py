@@ -623,6 +623,7 @@ def write_itunesdb(
     smart_playlists: Optional[List[PlaylistInfo]] = None,
     capabilities: Optional[DeviceCapabilities] = None,
     master_playlist_name: str = "iPod",
+    require_artwork: bool = False,
 ) -> bool:
     """
     Write a complete iTunesDB to an iPod.
@@ -650,6 +651,7 @@ def write_itunesdb(
         smart_playlists: List of PlaylistInfo for dataset 5 smart playlists.
         capabilities: Device capabilities from ``ipod_models``.  Auto-detected
                       from the current device if not provided.
+        require_artwork: Abort a cover-only write if any requested cover is unavailable.
         master_playlist_name: Display name for the auto-generated master playlist.
 
     Returns:
@@ -664,14 +666,14 @@ def write_itunesdb(
         return _write_itunesdb(
             ipod_path, tracks, db_id, backup, force_checksum, firewire_id,
             reference_itdb_path, pc_file_paths, playlists, smart_playlists,
-            capabilities, master_playlist_name, staged,
+            capabilities, master_playlist_name, staged, require_artwork,
         )
 
 
 def _write_itunesdb(
     ipod_path, tracks, db_id, backup, force_checksum, firewire_id,
     reference_itdb_path, pc_file_paths, playlists, smart_playlists,
-    capabilities, master_playlist_name, staged,
+    capabilities, master_playlist_name, staged, require_artwork,
 ) -> bool:
     from clickwheel.ipod.device_info import resolve_itdb_path, itdb_write_filename
 
@@ -877,6 +879,9 @@ def _write_itunesdb(
                 output_dir=staged,
             )
 
+            if require_artwork and not pc_file_paths.keys() <= dbid_to_imgid.keys():
+                logger.error("Cannot backfill all requested covers")
+                return False
             if dbid_to_imgid:
                 staged_art = staged
                 # Update mhii_link and artwork_size on tracks
@@ -903,6 +908,8 @@ def _write_itunesdb(
             else:
                 logger.warning("ART: write_artworkdb returned empty dict — no artwork was generated")
         except ImportError:
+            if require_artwork:
+                return False
             logger.warning(
                 "ART: Pillow/numpy not installed — skipping album art. "
                 "Install with: pip install clickwheel[artwork]"
@@ -1013,6 +1020,9 @@ def _write_itunesdb(
         if firewire_id:
             write_hash58(itdb_data, firewire_id)
             logger.info("HASH58 signature computed with FireWire ID: %s", firewire_id.hex())
+        elif staged_art:
+            logger.error("Cannot sign the updated artwork links without a FireWire ID")
+            return False
         elif source_itdb and len(source_itdb) >= 0x6C and source_itdb[0x58:0x6C] != bytes(20):
             # Last resort: copy hash58 from reference database
             # NOTE: This is WRONG if the database content changed! hash58 is content-dependent.
@@ -1072,8 +1082,12 @@ def _write_itunesdb(
                     logger.info("HASH72 signature written successfully")
                 else:
                     logger.warning("Could not extract hash info from reference database")
+                    if staged_art:
+                        return False
             else:
                 logger.warning("No HashInfo file and no reference database available")
+                if staged_art:
+                    return False
         else:
             # Use existing HashInfo file
             sha1 = _compute_itunesdb_sha1(itdb_data)

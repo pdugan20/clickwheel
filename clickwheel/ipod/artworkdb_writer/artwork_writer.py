@@ -13,6 +13,7 @@ ArtworkDB structure:
 """
 
 import struct
+import re
 import os
 import logging
 from dataclasses import dataclass, field
@@ -302,18 +303,16 @@ def _read_existing_artwork(artworkdb_path: str, artwork_dir: str) -> dict:
             'formats': {format_id: bytes},  # raw RGB565 pixel data
         }
     """
-    if not os.path.exists(artworkdb_path):
-        return {}
-
     try:
         with open(artworkdb_path, 'rb') as f:
             data = f.read()
-    except Exception as e:
-        logger.warning(f"ART: failed to read existing ArtworkDB: {e}")
+    except FileNotFoundError:
+        # A first sync has no database. The caller also checks whether
+        # any retained track expected an image from this file.
         return {}
 
-    if len(data) < 32 or data[:4] != b'mhfd':
-        return {}
+    if len(data) < 32 or data[:4] != b'mhfd' or struct.unpack_from('<I', data, 8)[0] > len(data):
+        raise OSError("Invalid or truncated ArtworkDB")
 
     entries = {}
 
@@ -351,6 +350,27 @@ def _read_existing_artwork(artworkdb_path: str, artwork_dir: str) -> dict:
     return entries
 
 
+def _thumbnail_name(data: bytes, mhni: int, end: int, format_id: int) -> str:
+    """Read the filename MHOD. An image can live in any numbered ithmb."""
+    name = mhni + struct.unpack_from('<I', data, mhni + 4)[0]
+    if (name + 14 > end or data[name:name + 4] != b'mhod'
+            or struct.unpack_from('<H', data, name + 12)[0] != 3):
+        raise OSError("Missing thumbnail filename")
+    header, total = struct.unpack_from('<II', data, name + 4)
+    body = name + header
+    if name + total > end or body + 12 > name + total:
+        raise OSError("Invalid thumbnail filename header")
+    length, encoding = struct.unpack_from('<IB', data, body)
+    start = body + 12
+    if start + length > name + total:
+        raise OSError("Truncated thumbnail filename")
+    filename = data[start:start + length].decode('utf-16-le' if encoding == 2 else 'utf-8')
+    filename = filename.rstrip('\0').removeprefix(':')
+    if not re.fullmatch(rf'F{format_id}_[0-9]+[.]ithmb', filename, re.IGNORECASE):
+        raise OSError("Invalid thumbnail filename")
+    return filename
+
+
 def _parse_mhii_existing(data: bytes, offset: int, artwork_dir: str) -> Optional[dict]:
     """
     Parse a single MHII entry from existing ArtworkDB and read its ithmb pixel data.
@@ -368,31 +388,32 @@ def _parse_mhii_existing(data: bytes, offset: int, artwork_dir: str) -> Optional
     child_offset = offset + header_size
     for _ in range(child_count):
         if child_offset + 14 > len(data) or data[child_offset:child_offset + 4] != b'mhod':
-            break
+            raise OSError("Incomplete artwork child record")
         mhod_header = struct.unpack('<I', data[child_offset + 4:child_offset + 8])[0]
         mhod_total = struct.unpack('<I', data[child_offset + 8:child_offset + 12])[0]
         mhod_type = struct.unpack('<H', data[child_offset + 12:child_offset + 14])[0]
 
+        if mhod_total < mhod_header or child_offset + mhod_total > len(data):
+            raise OSError("Invalid artwork child size")
         if mhod_type == 2:
             # Container MHOD with MHNI child
             mhni_offset = child_offset + mhod_header
-            if (mhni_offset + 28 <= len(data) and data[mhni_offset:mhni_offset + 4] == b'mhni'):
-                format_id = struct.unpack('<I', data[mhni_offset + 16:mhni_offset + 20])[0]
-                ithmb_offset = struct.unpack('<I', data[mhni_offset + 20:mhni_offset + 24])[0]
-                img_size = struct.unpack('<I', data[mhni_offset + 24:mhni_offset + 28])[0]
+            end = child_offset + mhod_total
+            if mhni_offset + 28 > end or data[mhni_offset:mhni_offset + 4] != b'mhni':
+                raise OSError("Incomplete thumbnail record")
+            format_id = struct.unpack('<I', data[mhni_offset + 16:mhni_offset + 20])[0]
+            ithmb_offset = struct.unpack('<I', data[mhni_offset + 20:mhni_offset + 24])[0]
+            img_size = struct.unpack('<I', data[mhni_offset + 24:mhni_offset + 28])[0]
 
-                # Read pixel data from ithmb file
-                ithmb_path = os.path.join(artwork_dir, f"F{format_id}_1.ithmb")
-                if os.path.exists(ithmb_path) and img_size > 0:
-                    try:
-                        with open(ithmb_path, 'rb') as f:
-                            f.seek(ithmb_offset)
-                            pixel_data = f.read(img_size)
-                        if len(pixel_data) == img_size:
-                            formats[format_id] = pixel_data
-                    except Exception as e:
-                        logger.debug(f"ART: failed to read ithmb data for imgId={img_id} "
-                                     f"format={format_id}: {e}")
+            # Read pixel data from ithmb file
+            filename = _thumbnail_name(data, mhni_offset, end, format_id)
+            ithmb_path = os.path.join(artwork_dir, filename)
+            with open(ithmb_path, 'rb') as f:
+                f.seek(ithmb_offset)
+                pixel_data = f.read(img_size)
+            if not img_size or len(pixel_data) != img_size:
+                raise OSError(f"Incomplete thumbnail for image {img_id}, format {format_id}")
+            formats[format_id] = pixel_data
 
         child_offset += mhod_total
 
@@ -475,14 +496,10 @@ def write_artworkdb(
     # Detect device artwork formats if not explicitly provided
     if artwork_formats is None:
         artwork_formats = get_artwork_formats(ipod_path)
+    if not artwork_formats:
+        return {}  # This model does not display cover art.
     device_formats = artwork_formats
     logger.info("ART: using formats %s", list(device_formats.keys()))
-
-    # Clean up stale ithmb files whose format IDs don't match the target
-    # device.  This prevents leftover files from a previous sync with wrong
-    # formats (e.g. Classic formats written to a Nano) from confusing the
-    # iPod firmware.
-    _cleanup_stale_ithmb_files(artwork_dir, set(device_formats.keys()))
 
     # Read reference ArtworkDB for header fields
     ref_mhfd = None
@@ -493,6 +510,19 @@ def write_artworkdb(
     # --- Step 0: Read existing artwork BEFORE we overwrite ithmb files ---
     artworkdb_path = os.path.join(source_dir, "ArtworkDB")
     existing_art = _read_existing_artwork(artworkdb_path, source_dir)
+    # Older databases associate the image by song ID without an mhiiLink.
+    by_song = {entry['song_id']: key for key, entry in existing_art.items() if entry['song_id']}
+    existing_links = {}
+    for track in tracks:
+        dbid = _get_track_field(track, 'dbid')
+        link = (_get_track_field(track, 'mhii_link') or _get_track_field(track, 'mhiiLink')
+                or by_song.get(dbid))
+        if link:
+            existing_links[dbid] = link
+        if link and link not in existing_art:
+            raise OSError(f"Cannot preserve image {link} from ArtworkDB")
+        if link and not existing_art[link]['formats'].keys() <= device_formats.keys():
+            raise OSError(f"Image {link} uses incompatible thumbnail formats")
     if existing_art:
         logger.info(f"ART: read {len(existing_art)} existing image entries from ArtworkDB")
 
@@ -519,6 +549,8 @@ def write_artworkdb(
 
         # Try to get art from PC source file
         art_bytes = None
+        if dbid in existing_links:
+            continue
         if pc_file_paths and dbid in pc_file_paths:
             tracks_with_pc_path += 1
             pc_path = pc_file_paths[dbid]
@@ -559,8 +591,7 @@ def write_artworkdb(
             continue
         # Leave existing covers for the preservation pass below. Only share
         # newly extracted images with tracks that have no usable cover.
-        link = _get_track_field(track, 'mhii_link') or _get_track_field(track, 'mhiiLink')
-        if dbid not in track_art and link in existing_art:
+        if dbid in existing_links:
             continue
         album = _get_track_field(track, 'album') or ''
         if not album:
@@ -595,11 +626,8 @@ def write_artworkdb(
             if not dbid or dbid in track_art:
                 continue  # Already has new art from PC extraction
 
-            # Check if this track had existing art via mhii_link
-            mhii_link = _get_track_field(track, 'mhii_link')
+            mhii_link = existing_links.get(dbid)
             if not mhii_link:
-                mhii_link = _get_track_field(track, 'mhiiLink')
-            if not mhii_link or mhii_link not in existing_art:
                 continue
 
             # Preserve this existing art entry
@@ -801,6 +829,9 @@ def write_artworkdb(
         except OSError:
             pass
         raise
+
+    if output_dir is None:
+        _cleanup_stale_ithmb_files(artwork_dir, set(device_formats))
 
     logger.info(f"Wrote ithmb files: {len(art_hash_written)} unique images, "
                 f"{len(entries)} MHII entries (per-track)")

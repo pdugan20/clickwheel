@@ -45,32 +45,35 @@ IPOD_STRIDE_OVERRIDE: dict[int, int] = {}
 
 
 def get_artwork_formats(ipod_path: str) -> dict[int, tuple[int, int]]:
-    """Return the correct format table for the connected iPod.
+    """Resolve cover formats for this mount without changing the global device."""
+    from clickwheel.ipod.device_info import (
+        DeviceInfo, _enrich_from_sysinfo_extended, get_current_device, read_sysinfo,
+    )
+    from clickwheel.ipod.ipod_models import (
+        capabilities_for_family_gen, extract_model_number, get_model_info,
+    )
 
-    Reads from the centralised DeviceInfo store (populated when the device
-    was selected).  Falls back to the model capabilities table, and finally
-    to iPod Classic formats as a safe default.
-    """
-    import logging
-    _log = logging.getLogger(__name__)
+    device = DeviceInfo(path=ipod_path)
+    try:
+        model = read_sysinfo(ipod_path).get("ModelNumStr", "")
+    except FileNotFoundError:
+        model = ""
+    _enrich_from_sysinfo_extended(device)
+    if device.artwork_formats:
+        # The converter uses the canonical dimensions for each ID.
+        if all(ALL_KNOWN_FORMATS.get(fid) == size
+               for fid, size in device.artwork_formats.items()):
+            return device.artwork_formats
+    info = get_model_info(extract_model_number(model) or device.model_number)
+    if info and capabilities_for_family_gen(*info[:2]) is not None:
+        return ithmb_formats_for_device(*info[:2])
 
-    from clickwheel.ipod.device_info import get_current_device
-    device = get_current_device()
-    if device is not None and device.artwork_formats:
-        _log.info(
-            "ART: using formats from DeviceInfo: %s",
-            list(device.artwork_formats.keys()),
-        )
-        return device.artwork_formats
-
-    # Try capabilities table via device family/generation
-    if device is not None and device.model_family and device.generation:
-        caps_fmts = ithmb_formats_for_device(device.model_family, device.generation)
-        if caps_fmts:
-            _log.info("ART: using formats from capabilities: %s", list(caps_fmts.keys()))
-            return caps_fmts
-
-    _log.info("ART: no DeviceInfo available — defaulting to iPod Classic formats")
+    current = get_current_device()
+    if current and current.path == ipod_path:
+        if current.artwork_formats:
+            return current.artwork_formats
+        if capabilities_for_family_gen(current.model_family, current.generation):
+            return ithmb_formats_for_device(current.model_family, current.generation)
     return IPOD_CLASSIC_FORMATS
 
 

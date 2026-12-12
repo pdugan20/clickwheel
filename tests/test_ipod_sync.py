@@ -457,3 +457,100 @@ def test_sync_playlist_with_description_unaffected(tmp_path, monkeypatch):
     db.close()
 
     assert result.library_updated is True
+
+
+def _artless_playlist(tmp_path, monkeypatch):
+    from clickwheel import actions, cli
+    from clickwheel.config import Config
+    from clickwheel.db import Database
+
+    cfg = Config(music_dir=tmp_path, project_dir=tmp_path, ipod_mount=tmp_path / "ipod")
+    cfg.ipod_mount.mkdir()
+    source = tmp_path / "track.mp3"
+    source.touch()
+    db = Database(cfg.db_path)
+    tags = {"artist": "Artist", "album": "Album", "title": "Song"}
+    db.upsert_track({**tags, "path": str(source), "format": "mp3", "has_art": 1})
+    db.commit()
+    db.save_playlist("p", [str(source)])
+    db.close()
+    track = {**tags, "dbid": 11, "trackID": 7, "mhiiLink": 0}
+    device = {"mhlt": [track], "mhlp": [{"Title": "p", "items": [{"trackID": 7}]}]}
+    calls = _capture_write_itunesdb(monkeypatch, [track])
+    monkeypatch.setattr("clickwheel.ipod.read_ipod", lambda mount: device)
+    monkeypatch.setattr(actions, "require_ipod", lambda _: device)
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+    monkeypatch.setattr(cli, "_check_macos", lambda: None)
+    return cfg, calls, track
+
+
+def test_merge_keeps_local_artwork_sources(tmp_path, monkeypatch):
+    from clickwheel import actions
+    from clickwheel.db import Database
+
+    cfg, calls, _ = _artless_playlist(tmp_path, monkeypatch)
+    db = Database(cfg.db_path)
+    try:
+        local = db.get_playlist("p")[0]
+        other = str(tmp_path / "coverless.mp3")
+        db.upsert_track(
+            {k: local[k] for k in ("artist", "album", "title")}
+            | {"path": other, "has_art": 0}
+        )
+        db.commit()
+        db.save_playlist("p", [local["path"], other])
+        result = actions.sync_playlist(cfg, db, "p", on_conflict="merge")
+    finally:
+        db.close()
+    assert result.library_updated
+    assert calls[0]["pc_file_paths"] == {11: str(tmp_path / "track.mp3")}
+    assert calls[0]["playlists"][0].track_ids == [11]
+
+
+def test_cli_artwork_only_sync(tmp_path, monkeypatch):
+    import pytest
+    from typer.testing import CliRunner
+
+    from clickwheel.cli import app
+
+    pytest.importorskip("PIL.Image")
+    pytest.importorskip("numpy")
+    cfg, calls, track = _artless_playlist(tmp_path, monkeypatch)
+    runner = CliRunner()
+    args = ["sync", "p", "--no-scan"]
+    preview = runner.invoke(app, [*args, "--dry-run"])
+    assert preview.exit_code == 0
+    assert "artwork" in preview.output.lower()
+    assert runner.invoke(app, args, input="n\n").exit_code == 0
+    assert not calls
+    result = runner.invoke(app, args, input="y\n")
+    assert result.exit_code == 0, result.output
+    assert calls[0]["pc_file_paths"] == {11: str(tmp_path / "track.mp3")}
+    assert calls[0]["playlists"][0].track_ids == [11]
+    assert not (cfg.ipod_mount / "iPod_Control" / "Music").exists()
+    track["mhiiLink"] = 100
+    assert "up to date" in runner.invoke(app, args).output
+    assert len(calls) == 1
+
+    # Tracks outside the playlist are kept, so they need no copy operation.
+    track["mhiiLink"] = 0
+    from clickwheel import actions
+
+    device = actions.require_ipod(cfg)
+    device["mhlt"].append({"dbid": 12, "trackID": 8, "title": "Other"})
+    result = runner.invoke(app, args, input="y\n")
+    assert result.exit_code == 0, result.output
+    assert calls[1]["pc_file_paths"] == {11: str(tmp_path / "track.mp3")}
+
+
+def test_cover_only_update_does_not_drop_smart_playlists(tmp_path, monkeypatch):
+    from clickwheel import actions
+
+    cfg, calls, track = _artless_playlist(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "clickwheel.ipod.read_ipod",
+        lambda _: {"mhlt": [track], "mhlp_smart": [{"Title": "Smart mix"}]},
+    )
+    diff = actions.Diff(playlist="p", artwork_sources=[{**track, "path": "track.mp3"}])
+    assert not actions.backfill_ipod_artwork(cfg, diff)
+    assert calls == []
