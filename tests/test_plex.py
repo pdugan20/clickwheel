@@ -6,7 +6,9 @@ server here; the upload/connect codepaths are exercised manually.
 from __future__ import annotations
 
 import unicodedata
+from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -738,3 +740,77 @@ def test_pull_playlist_missing_on_plex(
 
     with pytest.raises(PlexPlaylistNotFoundError):
         pull_playlist_from_plex(cfg, populated_db, "Nope")
+
+
+# ---------------------------------------------------------------------------
+# Plex album lookup, year and cover download (Plex fallback for `fix`)
+# ---------------------------------------------------------------------------
+
+
+class _ArtSection:
+    def __init__(self, tracks: list[SimpleNamespace]) -> None:
+        self._tracks = tracks
+
+    def searchTracks(self, title: str) -> list[SimpleNamespace]:  # noqa: N802
+        return [t for t in self._tracks if t.title == title]
+
+
+@pytest.fixture
+def cover_downloads(monkeypatch) -> list[str]:
+    """Stub urllib's urlopen. Each request returns b"cover:<url>"; the
+    requested URLs are collected in the returned list."""
+    import io
+
+    urls: list[str] = []
+
+    def fake_urlopen(url: str, timeout: float) -> io.BytesIO:
+        urls.append(url)
+        return io.BytesIO(b"cover:" + url.encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    return urls
+
+
+def _art_track(title: str, location: str, album: SimpleNamespace) -> SimpleNamespace:
+    return SimpleNamespace(title=title, locations=[location], album=lambda: album)
+
+
+def test_find_album_for_file_confirms_track_by_path():
+    """Two tracks share a title; only the one at our file's path counts,
+    even when the two paths differ only in Unicode normalization."""
+    path = "/music/Sinéad O'Connor/I Do Not Want/01 Intro.flac"
+    other = SimpleNamespace(title="Other")
+    wanted = SimpleNamespace(title="Wanted")
+    section = _ArtSection(
+        [
+            _art_track("Intro", "/music/Someone Else/Album/01 Intro.flac", other),
+            _art_track("Intro", unicodedata.normalize("NFC", path), wanted),
+        ]
+    )
+
+    album = _plex.find_album_for_file(
+        section, unicodedata.normalize("NFD", path), "Intro"
+    )
+
+    assert album is wanted
+
+
+def test_find_album_for_file_no_track_at_path():
+    section = _ArtSection([_art_track("Song", "/music/a.mp3", SimpleNamespace())])
+
+    assert _plex.find_album_for_file(section, "/music/b.mp3", "Song") is None
+
+
+def test_album_year_falls_back_to_release_date():
+    assert _plex.album_year(SimpleNamespace(year=1990)) == 1990
+    album = SimpleNamespace(year=None, originallyAvailableAt=date(1987, 5, 1))
+    assert _plex.album_year(album) == 1987
+    assert _plex.album_year(SimpleNamespace(year=None)) is None
+
+
+def test_download_album_art(cover_downloads):
+    album = SimpleNamespace(thumb="/t/2", thumbUrl="http://plex/wanted")
+
+    assert _plex.download_album_art(album) == b"cover:http://plex/wanted"
+    assert _plex.download_album_art(SimpleNamespace(thumb=None)) is None
+    assert cover_downloads == ["http://plex/wanted"]
