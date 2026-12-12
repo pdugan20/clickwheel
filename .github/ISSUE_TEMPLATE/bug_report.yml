@@ -1,0 +1,57 @@
+name: Bug report
+description: Something in clickwheel doesn't work as expected
+labels: ['bug']
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. clickwheel scan
+        2. clickwheel fix "Nirvana"
+  - type: input
+    id: clickwheel-version
+    attributes:
+      label: clickwheel version
+      description: Output of `clickwheel --version`
+    validations:
+      required: true
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS version
+  - type: input
+    id: ipod
+    attributes:
+      label: iPod model, generation and firmware
+      description: Leave blank if the iPod isn't involved.
+      placeholder: iPod Classic 7th gen, firmware 2.0.5
+  - type: dropdown
+    id: library-location
+    attributes:
+      label: Where is your music library?
+      options:
+        - Local disk
+        - External drive
+        - SMB or other network share
+        - Other
+  - type: dropdown
+    id: plex
+    attributes:
+      label: Is Plex set up in clickwheel?
+      options:
+        - 'No'
+        - 'Yes'
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or logs
+      description: Remove API keys, tokens and anything else you'd rather keep private.
+      render: text
