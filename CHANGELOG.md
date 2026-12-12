@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 This project uses [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [0.20.1](https://github.com/pdugan20/clickwheel/compare/v0.20.0...v0.20.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* generate ipod artwork on sync ([#216](https://github.com/pdugan20/clickwheel/issues/216)) ([6c787d3](https://github.com/pdugan20/clickwheel/commit/6c787d3a6bd418c830429a6ffba4ee1cc9d685a3))
+
 ## [0.20.0](https://github.com/pdugan20/clickwheel/compare/v0.19.2...v0.20.0) (2026-12-12)
 
 
