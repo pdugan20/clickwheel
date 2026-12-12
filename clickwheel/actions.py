@@ -846,12 +846,14 @@ def apply_cloud_artwork(
     supply (no match, no year, or no cover) fall back to the album art
     and year Plex already has. Plex-filled albums are listed in
     `plex_filled`. Each album folder is looked up in Plex once: after its
-    files are written, the folder is recorded in `plex_art_lookups`, and
-    later runs skip its lookup unless `refresh=True`. Folders with a Plex
-    error or a failed file write aren't recorded, so the next run retries
-    them.
+    files are written, the folder and its exact set of tracks are recorded
+    in `plex_art_lookups`, and later runs skip its lookup while that set is
+    unchanged, unless `refresh=True`. Adding or removing a track, a Plex
+    error, or a failed file write means the folder is looked up again.
     """
     from collections import defaultdict
+    from hashlib import sha256
+    from http.client import HTTPException
 
     from mutagen import MutagenError
 
@@ -867,7 +869,13 @@ def apply_cloud_artwork(
     plex_ctx: dict = {}  # server + music section, connected on first use
 
     def _plex_fallback(
-        folder: Path, path: Path, title: str | None, *, need_art: bool, need_year: bool
+        folder: Path,
+        folder_tracks: str,
+        path: Path,
+        title: str | None,
+        *,
+        need_art: bool,
+        need_year: bool,
     ) -> tuple[bytes | None, int | None, bool]:
         """Art and year Plex has for the album holding `path`, fetching only
         what's needed. The third value is True when the lookup finished
@@ -879,7 +887,7 @@ def apply_cloud_artwork(
         """
         if cfg is None or not cfg.plex_enabled or not title or result.plex_error:
             return None, None, False
-        if not refresh and db.has_plex_art_lookup(str(folder)):
+        if not refresh and db.has_plex_art_lookup(str(folder), folder_tracks):
             return None, None, False
         from clickwheel import plex as _plex
 
@@ -914,7 +922,9 @@ def apply_cloud_artwork(
             # unrecorded, so the next run tries the cover again.
             try:
                 plex_art = _plex.download_album_art(plex_album)
-            except OSError as exc:
+            except (OSError, HTTPException) as exc:
+                # HTTPException covers a cover response cut off mid-download
+                # (IncompleteRead), which isn't an OSError.
                 result.plex_failed.append(f"{path.parent.name}: {exc}")
                 return None, plex_year, False
         return plex_art, plex_year, True
@@ -986,9 +996,13 @@ def apply_cloud_artwork(
         plex_art: bytes | None = None
         plex_year: int | None = None
         plex_looked_up = False
+        # The folder's track set when Plex was asked: adding or removing a
+        # track changes it, so the new tracks get a fresh lookup.
+        folder_tracks = sha256("\n".join(sorted(map(str, paths))).encode()).hexdigest()
         if art is None or match_year is None:
             plex_art, plex_year, plex_looked_up = _plex_fallback(
                 folder,
+                folder_tracks,
                 rep_path,
                 rep_title,
                 need_art=art is None,
@@ -1002,7 +1016,7 @@ def apply_cloud_artwork(
 
         if art is None and match_year is None:
             if plex_looked_up:
-                db.save_plex_art_lookup(str(folder), found=False)
+                db.save_plex_art_lookup(str(folder), folder_tracks, found=False)
             continue
 
         plex_wrote = False
@@ -1029,7 +1043,7 @@ def apply_cloud_artwork(
         # Record the lookup only once every file took the write, so a
         # folder with a failed write gets Plex's data again next run.
         if plex_looked_up and len(result.write_failed) == write_failures_before:
-            db.save_plex_art_lookup(str(folder), found=plex_found)
+            db.save_plex_art_lookup(str(folder), folder_tracks, found=plex_found)
 
     return result
 

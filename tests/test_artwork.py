@@ -971,6 +971,54 @@ def test_apply_cloud_artwork_plex_fetches_only_what_is_missing(
     assert downloads == []
 
 
+def test_apply_cloud_artwork_plex_looks_up_again_when_folder_gains_tracks(
+    tmp_path, tmp_db: Database, monkeypatch
+):
+    """A folder recorded as looked up gets a new Plex lookup once a track is
+    added, and none while its tracks are unchanged."""
+    _, _, lookups = _plex_fallback_setup(
+        tmp_path, monkeypatch, {"A": None}, lambda plex_path: (_PLEX_ART, 1977)
+    )
+    cfg = _plex_cfg(tmp_path)
+    actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=cfg)
+    actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=cfg)
+    assert lookups == ["A"]
+
+    added = tmp_path / "A" / "02.mp3"
+    added.write_bytes(b"")
+    monkeypatch.setattr(
+        "clickwheel.library.find_audio_files",
+        lambda target: [tmp_path / "A" / "01.mp3", added],
+    )
+    actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=cfg)
+
+    assert lookups == ["A", "A"]
+
+
+def test_apply_cloud_artwork_plex_truncated_cover_keeps_going(
+    tmp_path, tmp_db: Database, monkeypatch
+):
+    """A cover response cut off mid-download (http.client.IncompleteRead,
+    which isn't an OSError) is recorded for that album, and later albums
+    are still processed."""
+    from http.client import IncompleteRead
+
+    def lookup(plex_path):
+        if Path(plex_path).parent.name == "A":
+            return (IncompleteRead(b"partial", 10), 1977)
+        return (_PLEX_ART, 1980)
+
+    writes, _, _ = _plex_fallback_setup(
+        tmp_path, monkeypatch, {"A": None, "B": None}, lookup
+    )
+
+    result = actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=_plex_cfg(tmp_path))
+
+    assert writes == {"A": (None, 1977), "B": (_PLEX_ART, 1980)}
+    assert len(result.plex_failed) == 1
+    assert result.plex_failed[0].startswith("A: ")
+
+
 def test_apply_cloud_artwork_plex_errors_are_retried(
     tmp_path, tmp_db: Database, monkeypatch
 ):

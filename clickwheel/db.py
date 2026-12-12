@@ -97,15 +97,17 @@ CREATE TABLE IF NOT EXISTS genre_matches (
     PRIMARY KEY (artist, album)
 );
 
--- Album folders the `fix` Plex fallback has already looked up, with
--- whether Plex had what was missing. Keyed by folder because fix works one
--- folder at a time (a two-disc album can span two folders). Later fix runs
--- skip these folders' Plex lookups, so an unchanged library makes no Plex
--- calls. Folders with a Plex error or a failed file write aren't recorded,
--- so they're retried. Cleared by `clickwheel fix --refresh-mb`.
+-- Album folders the `fix` Plex fallback has already looked up, with a
+-- digest of the folder's track paths at the time and whether Plex had what
+-- was missing. Keyed by folder because fix works one folder at a time (a
+-- two-disc album can span two folders). Later fix runs skip a folder's Plex
+-- lookup while its track set is unchanged, so an unchanged library makes no
+-- Plex calls. Folders with a Plex error or a failed file write aren't
+-- recorded, so they're retried. Cleared by `clickwheel fix --refresh-mb`.
 -- CREATE IF NOT EXISTS covers existing DBs, so no _migrate() entry is needed.
 CREATE TABLE IF NOT EXISTS plex_art_lookups (
     folder TEXT PRIMARY KEY,
+    tracks_digest TEXT NOT NULL,
     found INTEGER NOT NULL,
     fetched_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -399,25 +401,30 @@ class Database:
         self.conn.commit()
         return cur.rowcount
 
-    def has_plex_art_lookup(self, folder: str) -> bool:
-        """True if the `fix` Plex fallback already looked up this folder."""
+    def has_plex_art_lookup(self, folder: str, tracks_digest: str) -> bool:
+        """True if the `fix` Plex fallback already looked up this folder
+        while it held the same tracks."""
         row = self.conn.execute(
-            "SELECT 1 FROM plex_art_lookups WHERE folder = ?", (folder,)
+            "SELECT 1 FROM plex_art_lookups WHERE folder = ? AND tracks_digest = ?",
+            (folder, tracks_digest),
         ).fetchone()
         return row is not None
 
-    def save_plex_art_lookup(self, folder: str, *, found: bool) -> None:
+    def save_plex_art_lookup(
+        self, folder: str, tracks_digest: str, *, found: bool
+    ) -> None:
         """Record a completed Plex fallback lookup. `found` is whether Plex
         had what the folder was missing."""
         self.conn.execute(
             """
-            INSERT INTO plex_art_lookups (folder, found)
-            VALUES (?, ?)
+            INSERT INTO plex_art_lookups (folder, tracks_digest, found)
+            VALUES (?, ?, ?)
             ON CONFLICT(folder) DO UPDATE SET
+                tracks_digest = excluded.tracks_digest,
                 found = excluded.found,
                 fetched_at = CURRENT_TIMESTAMP
             """,
-            (folder, int(found)),
+            (folder, tracks_digest, int(found)),
         )
         self.conn.commit()
 
