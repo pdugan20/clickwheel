@@ -554,3 +554,21 @@ def test_cover_only_update_does_not_drop_smart_playlists(tmp_path, monkeypatch):
     diff = actions.Diff(playlist="p", artwork_sources=[{**track, "path": "track.mp3"}])
     assert not actions.backfill_ipod_artwork(cfg, diff)
     assert calls == []
+
+
+def test_artwork_backfill_creates_missing_playlist(tmp_path, monkeypatch):
+    import pytest
+    from typer.testing import CliRunner
+
+    from clickwheel import actions, cli
+
+    pytest.importorskip("PIL.Image")
+    pytest.importorskip("numpy")
+    cfg, calls, _ = _artless_playlist(tmp_path, monkeypatch)
+    device = actions.require_ipod(cfg)
+    device["mhlp"] = []
+    device["mhlt"].append({"dbid": 12, "trackID": 8, "title": "Other"})
+    result = CliRunner().invoke(cli.app, ["sync", "p", "--no-scan"], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert calls[0]["pc_file_paths"] == {11: str(tmp_path / "track.mp3")}
+    assert [(p.name, p.track_ids) for p in calls[0]["playlists"]] == [("p", [11])]

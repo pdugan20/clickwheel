@@ -921,6 +921,8 @@ def sync(
 
     if d.artwork_sources:
         info(f"  Fill missing artwork for {len(d.artwork_sources)} tracks")
+        if not d.device_playlist_matches:
+            info(f"  Sync playlist '{playlist_name}' on the iPod")
 
     if dry_run:
         warn("Dry run — nothing was changed.")
@@ -937,7 +939,7 @@ def sync(
         db.close()
         return
 
-    if not d.to_add and d.artwork_sources:
+    if not d.to_add and d.artwork_sources and d.device_playlist_matches:
         try:
             with spinner("Updating iPod artwork"):
                 updated = actions.backfill_ipod_artwork(cfg, d)
@@ -978,6 +980,13 @@ def sync(
             result = actions.sync_playlist(
                 cfg, db, playlist_name, diff=d, on_event=_on_event
             )
+    except actions.PlaylistConflictError as exc:
+        error(
+            f"Playlist '{exc.existing_name}' already exists on the iPod. "
+            "Choose a different playlist name."
+        )
+        db.close()
+        raise typer.Exit(1) from exc
     except LibraryNotFoundError as exc:
         error(str(exc))
         db.close()

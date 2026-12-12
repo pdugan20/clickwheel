@@ -314,6 +314,7 @@ class Diff:
     to_remove: list[tuple[str, str, str]] = field(default_factory=list)
     unchanged: list[tuple[str, str, str]] = field(default_factory=list)
     artwork_sources: list[dict] = field(default_factory=list)
+    device_playlist_matches: bool = False
 
     @property
     def add_size_bytes(self) -> int:
@@ -1646,12 +1647,28 @@ def compute_diff(cfg: Config, db: Database, playlist_name: str) -> Diff:
             if not get_artwork_formats(str(cfg.ipod_mount)):
                 sources = []
 
+    # Library membership alone does not establish that this playlist
+    # exists on the device or contains the requested tracks in order.
+    device_playlist_matches = False
+    if sources:
+        from clickwheel.ipod import get_ipod_playlists
+
+        by_id = {t["trackID"]: _track_key(t) for t in ipod_tracks if t.get("trackID")}
+        expected = [_track_key(t) for t in playlist_tracks]
+        device_playlist_matches = any(
+            p["name"] == playlist_name
+            and not p["is_smart"]
+            and [by_id.get(tid) for tid in p["item_track_ids"]] == expected
+            for p in get_ipod_playlists(ipod_db)
+        )
+
     return Diff(
         playlist=playlist_name,
         to_add=[t for t in playlist_tracks if _track_key(t) not in ipod_set],
         to_remove=sorted(ipod_set - playlist_set),
         unchanged=sorted(playlist_set & ipod_set),
         artwork_sources=sources,
+        device_playlist_matches=device_playlist_matches,
     )
 
 

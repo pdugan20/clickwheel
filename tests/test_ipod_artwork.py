@@ -271,3 +271,28 @@ def test_backfill_reads_named_thumbnail_file(backfill):
     )
     thumb.rename(art / second)
     assert write()
+
+
+@pytest.mark.parametrize("alternate", [1056, 1068])
+def test_preserve_alternate_classic_thumbnail(backfill, alternate):
+    import struct
+
+    from clickwheel.ipod.artworkdb_writer.artwork_writer import _read_existing_artwork
+
+    control, old, missing, write = backfill
+    art = control / "Artwork"
+    db = art / "ArtworkDB"
+    original = art / "F1055_1.ithmb"
+    pixels = original.read_bytes()
+    target = art / f"F{alternate}_1.ithmb"
+    data = db.read_bytes().replace(
+        struct.pack("<I", 1055), struct.pack("<I", alternate)
+    )
+    db.write_bytes(
+        data.replace(original.name.encode("utf-16-le"), target.name.encode("utf-16-le"))
+    )
+    original.rename(target)
+    assert write()
+    entries = _read_existing_artwork(str(db), str(art))
+    assert entries[old.mhii_link]["formats"][alternate] == pixels
+    assert 1055 in entries[missing.mhii_link]["formats"]

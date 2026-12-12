@@ -498,7 +498,14 @@ def write_artworkdb(
         artwork_formats = get_artwork_formats(ipod_path)
     if not artwork_formats:
         return {}  # This model does not display cover art.
-    device_formats = artwork_formats
+    # Keep compatible alternate cover sizes already on the device. New
+    # covers still use the model's preferred format set.
+    device_formats = dict(artwork_formats)
+    alternates = set()
+    if 1055 in device_formats:
+        alternates.update((1056, 1068))  # Classic medium
+    if 1071 in device_formats:
+        alternates.add(1084)  # Nano 4G large
     logger.info("ART: using formats %s", list(device_formats.keys()))
 
     # Read reference ArtworkDB for header fields
@@ -521,8 +528,11 @@ def write_artworkdb(
             existing_links[dbid] = link
         if link and link not in existing_art:
             raise OSError(f"Cannot preserve image {link} from ArtworkDB")
-        if link and not existing_art[link]['formats'].keys() <= device_formats.keys():
-            raise OSError(f"Image {link} uses incompatible thumbnail formats")
+        if link:
+            for fmt in existing_art[link]['formats'].keys() - device_formats.keys():
+                if fmt not in alternates:
+                    raise OSError(f"Image {link} uses incompatible thumbnail formats")
+                device_formats[fmt] = ALL_KNOWN_FORMATS[fmt]
     if existing_art:
         logger.info(f"ART: read {len(existing_art)} existing image entries from ArtworkDB")
 
@@ -658,7 +668,7 @@ def write_artworkdb(
     # New art (from PC JPEG/PNG)
     for h, art_bytes in art_map.items():
         formats = {}
-        for fmt_id in sorted(device_formats.keys()):
+        for fmt_id in sorted(artwork_formats):
             result = convert_art_for_ipod(art_bytes, fmt_id)
             if result:
                 formats[fmt_id] = result
