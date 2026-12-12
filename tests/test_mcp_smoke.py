@@ -55,6 +55,26 @@ def test_smoke_tools_list_includes_read_tools(modern):
     assert expected <= names, f"missing tools: {expected - names}"
 
 
+def test_smoke_initialize_reports_package_version():
+    """Clients and health checks see which clickwheel release is running."""
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    from clickwheel import __version__
+
+    async def _run() -> str:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "clickwheel.mcp"],
+        )
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                result = await session.initialize()
+                return result.server_info.version
+
+    assert asyncio.run(_run()) == __version__
+
+
 @contextmanager
 def _running_http_server():
     """Start the real Streamable HTTP entry point on an ephemeral port."""
