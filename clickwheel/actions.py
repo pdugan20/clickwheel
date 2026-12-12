@@ -846,9 +846,9 @@ def apply_cloud_artwork(
     supply (no match, no year, or no cover) fall back to the album art
     and year Plex already has. Plex-filled albums are listed in
     `plex_filled`. Each album folder is looked up in Plex once: after its
-    files are written, the folder and its exact set of tracks are recorded
-    in `plex_art_lookups`, and later runs skip its lookup while that set is
-    unchanged, unless `refresh=True`. Adding or removing a track, a Plex
+    files are written, the folder and its post-write file state are recorded
+    in `plex_art_lookups`, and later runs skip its lookup while that state is
+    unchanged, unless `refresh=True`. Adding, replacing or removing a track, a Plex
     error, or a failed file write means the folder is looked up again.
     """
     from collections import defaultdict
@@ -868,9 +868,24 @@ def apply_cloud_artwork(
     network_calls = 0
     plex_ctx: dict = {}  # server + music section, connected on first use
 
+    def _track_digest(paths: list[Path]) -> str | None:
+        """Fingerprint incomplete Plex candidates without reading audio data."""
+        digest = sha256()
+        for path in sorted(paths):
+            try:
+                stat = path.stat()
+            except OSError:
+                # A disappearing file or unavailable share must not poison the cache.
+                return None
+            digest.update(str(path).encode())
+            digest.update(
+                f"\0{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ino}\0".encode()
+            )
+        return digest.hexdigest()
+
     def _plex_fallback(
         folder: Path,
-        folder_tracks: str,
+        paths: list[Path],
         path: Path,
         title: str | None,
         *,
@@ -887,7 +902,8 @@ def apply_cloud_artwork(
         """
         if cfg is None or not cfg.plex_enabled or not title or result.plex_error:
             return None, None, False
-        if not refresh and db.has_plex_art_lookup(str(folder), folder_tracks):
+        digest = None if refresh else _track_digest(paths)
+        if digest is not None and db.has_plex_art_lookup(str(folder), digest):
             return None, None, False
         from clickwheel import plex as _plex
 
@@ -996,13 +1012,10 @@ def apply_cloud_artwork(
         plex_art: bytes | None = None
         plex_year: int | None = None
         plex_looked_up = False
-        # The folder's track set when Plex was asked: adding or removing a
-        # track changes it, so the new tracks get a fresh lookup.
-        folder_tracks = sha256("\n".join(sorted(map(str, paths))).encode()).hexdigest()
         if art is None or match_year is None:
             plex_art, plex_year, plex_looked_up = _plex_fallback(
                 folder,
-                folder_tracks,
+                paths,
                 rep_path,
                 rep_title,
                 need_art=art is None,
@@ -1015,8 +1028,8 @@ def apply_cloud_artwork(
         plex_found = plex_art is not None or plex_year is not None
 
         if art is None and match_year is None:
-            if plex_looked_up:
-                db.save_plex_art_lookup(str(folder), folder_tracks, found=False)
+            if plex_looked_up and (digest := _track_digest(paths)):
+                db.save_plex_art_lookup(str(folder), digest, found=False)
             continue
 
         plex_wrote = False
@@ -1042,8 +1055,12 @@ def apply_cloud_artwork(
             result.plex_filled.append(f"{artist} — {album}")
         # Record the lookup only once every file took the write, so a
         # folder with a failed write gets Plex's data again next run.
-        if plex_looked_up and len(result.write_failed) == write_failures_before:
-            db.save_plex_art_lookup(str(folder), folder_tracks, found=plex_found)
+        if (
+            plex_looked_up
+            and len(result.write_failed) == write_failures_before
+            and (digest := _track_digest(paths))
+        ):
+            db.save_plex_art_lookup(str(folder), digest, found=plex_found)
 
     return result
 

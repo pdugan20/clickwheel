@@ -995,6 +995,28 @@ def test_apply_cloud_artwork_plex_looks_up_again_when_folder_gains_tracks(
     assert lookups == ["A", "A"]
 
 
+def test_plex_retries_same_path_replacement_but_skips_its_own_writes(
+    tmp_path, tmp_db: Database, monkeypatch
+):
+    _, _, lookups = _plex_fallback_setup(
+        tmp_path, monkeypatch, {"A": None}, lambda plex_path: (_PLEX_ART, 1977)
+    )
+    cfg = _plex_cfg(tmp_path)
+    track = tmp_path / "A" / "01.mp3"
+
+    def embed(path, *, art, year):
+        path.write_bytes(art)
+        return True, True
+
+    monkeypatch.setattr("clickwheel.library.write_album_metadata", embed)
+    for original in (b"", b"replacement without artwork"):
+        track.write_bytes(original)
+        actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=cfg)
+        assert track.read_bytes() == _PLEX_ART
+        actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=cfg)
+    assert lookups == ["A", "A"]
+
+
 def test_apply_cloud_artwork_plex_truncated_cover_keeps_going(
     tmp_path, tmp_db: Database, monkeypatch
 ):

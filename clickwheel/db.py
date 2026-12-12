@@ -98,10 +98,10 @@ CREATE TABLE IF NOT EXISTS genre_matches (
 );
 
 -- Album folders the `fix` Plex fallback has already looked up, with a
--- digest of the folder's track paths at the time and whether Plex had what
+-- digest of the tracks after tagging and whether Plex supplied what
 -- was missing. Keyed by folder because fix works one folder at a time (a
 -- two-disc album can span two folders). Later fix runs skip a folder's Plex
--- lookup while its track set is unchanged, so an unchanged library makes no
+-- lookup while its files are unchanged, so an unchanged library makes no
 -- Plex calls. Folders with a Plex error or a failed file write aren't
 -- recorded, so they're retried. Cleared by `clickwheel fix --refresh-mb`.
 -- CREATE IF NOT EXISTS covers existing DBs, so no _migrate() entry is needed.
