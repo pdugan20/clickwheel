@@ -16,8 +16,9 @@ hook enforces this).
    last release.
 3. When you **merge the release PR**, release-please tags `vX.Y.Z` and creates
    the GitHub Release with the changelog notes.
-4. The tag push triggers `publish.yml`, which builds the wheel and publishes to
-   PyPI via OIDC trusted publishing (no tokens).
+4. The tag push triggers `publish.yml`. Its job waits for approval on the `pypi`
+   environment: open the run and choose **Review deployments → Approve**. It then
+   builds the wheel and publishes to PyPI via OIDC trusted publishing (no tokens).
 
 ## Version bump rules
 
@@ -62,27 +63,28 @@ The OIDC job never checks out or executes repository source.
    cascades into `publish.yml` (the default `GITHUB_TOKEN` does not trigger
    downstream workflows).
 
-## Required post-merge repository settings
+## Repository settings
 
-The workflow source guards are only one layer. The following live GitHub/Codecov
-settings are **required after this PR merges and are not completed by this PR**:
+The workflow guards work together with these GitHub settings. They live in the
+repository settings rather than in code, so check there if this list looks out
+of date.
 
-- [ ] Protect the `pypi` environment with a required reviewer, prevent
-      self-review, and restrict deployments to protected `v*` tags.
-- [ ] Protect the `testpypi` environment with a required reviewer, prevent
-      self-review, and restrict deployments to the protected `main` branch.
-- [ ] Add a release-tag ruleset for `v*` that blocks deletion and force updates
-      and limits tag creation to the release automation identity. The workflow also
-      rejects anything except exact `vX.Y.Z` and requires the tagged commit to be
-      reachable from the current protected default-branch history.
-- [ ] Require the complete CI/status-check set on `main`, require pull-request
-      review, require branches to be up to date, and disallow bypasses appropriate
-      for the repository owner.
-- [ ] Configure Codecov protected-branch uploads. Store `CODECOV_TOKEN` as a
-      GitHub Actions secret (or install/configure the Codecov GitHub App's supported
-      tokenless flow), pass it only to the pinned Codecov upload step, and decide
-      whether upload failures should become required. The current tokenless,
-      `fail_ci_if_error: false` upload remains a documented residual until then.
+- **`pypi` environment:** deploys only from `v*` tags, and `pdugan20` must
+  approve each deployment. Self-review is allowed, because the maintainer who
+  merges the release PR is also the only reviewer.
+- **`testpypi` environment:** deploys only from `main`, with the same approval.
+- **Release tags:** one ruleset blocks deleting or moving `v*` tags. Another
+  limits creating them to `pdugan20`, the account behind `RELEASE_PLEASE_TOKEN`.
+  `publish.yml` also rejects anything except an exact `vX.Y.Z` tag on a commit
+  in `main`'s history.
+- **`main`:** the `main protection` ruleset requires `CI Gate` and
+  `Validate PR Title` to pass on a branch that is up to date with `main`,
+  resolved review threads, squash merges and linear history, and it blocks force
+  pushes and deletion. Nobody can bypass it. It requires no approving reviews,
+  because with one maintainer a required review would block every merge.
+- **Codecov:** CI uploads coverage without a token from one test job, and an
+  upload failure doesn't fail CI (`fail_ci_if_error: false`). The coverage
+  threshold itself is enforced by pytest (`--cov-fail-under`).
 
 ## Troubleshooting
 

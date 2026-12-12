@@ -21,6 +21,7 @@ from mcp.types import (
     ToolAnnotations,
 )
 
+from clickwheel import __version__
 from clickwheel.config import Config, load_config
 from clickwheel.db import Database
 
@@ -243,6 +244,7 @@ from clickwheel.mcp.ui import MCPAppsExtension  # noqa: E402
 
 mcp = MCPServer(
     name="clickwheel",
+    version=__version__,
     instructions=INSTRUCTIONS,
     icons=[SERVER_ICON],
     extensions=[MCPAppsExtension()],
