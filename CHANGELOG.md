@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 This project uses [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [0.20.0](https://github.com/pdugan20/clickwheel/compare/v0.19.2...v0.20.0) (2026-12-12)
+
+
+### Features
+
+* fall back to plex album art and year in fix ([#215](https://github.com/pdugan20/clickwheel/issues/215)) ([3e6d743](https://github.com/pdugan20/clickwheel/commit/3e6d743dbd7b38b76164aa1df71d4ff466d5fbad))
+
+
+### Bug Fixes
+
+* patch web security alerts and report the mcp server version ([#221](https://github.com/pdugan20/clickwheel/issues/221)) ([031fc08](https://github.com/pdugan20/clickwheel/commit/031fc0880c83c9962798230c64bdb87b3cdeadb0))
+
+
+### Documentation
+
+* describe the current release and branch protection settings ([#222](https://github.com/pdugan20/clickwheel/issues/222)) ([3a0ed2d](https://github.com/pdugan20/clickwheel/commit/3a0ed2d1fd5f154e63d4befb5c23f6892c778ae8))
+
 ## [0.19.2](https://github.com/pdugan20/clickwheel/compare/v0.19.1...v0.19.2) (2026-12-11)
 
 
