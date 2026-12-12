@@ -403,6 +403,9 @@ class ArtworkResult:
     albums_skipped_complete: int = 0  # already had art + year, no MB call
     cache_hits: int = 0  # served from mb_matches, no MB call
     cache_misses: int = 0  # actually hit MusicBrainz
+    plex_filled: list[str] = field(default_factory=list)  # albums Plex helped
+    plex_error: str | None = None  # why the Plex fallback was skipped
+    plex_failed: list[str] = field(default_factory=list)  # per-album errors
 
 
 @dataclass
@@ -814,6 +817,7 @@ def apply_cloud_artwork(
     *,
     refresh: bool = False,
     on_album: Callable[[str], None] | None = None,
+    cfg: Config | None = None,
 ) -> ArtworkResult:
     """Embed cloud cover art and canonical release years under `target`.
 
@@ -837,8 +841,19 @@ def apply_cloud_artwork(
     fails (a transient network issue) are reported in
     `art_fetch_failed`. `on_album` is called with "Artist — Album" as
     each album is processed.
+
+    When `cfg` has Plex enabled, albums that MusicBrainz couldn't fully
+    supply (no match, no year, or no cover) fall back to the album art
+    and year Plex already has. Plex-filled albums are listed in
+    `plex_filled`. Each album folder is looked up in Plex once: after its
+    files are written, the folder and its post-write file state are recorded
+    in `plex_art_lookups`, and later runs skip its lookup while that state is
+    unchanged, unless `refresh=True`. Adding, replacing or removing a track, a Plex
+    error, or a failed file write means the folder is looked up again.
     """
     from collections import defaultdict
+    from hashlib import sha256
+    from http.client import HTTPException
 
     from mutagen import MutagenError
 
@@ -851,16 +866,98 @@ def apply_cloud_artwork(
 
     result = ArtworkResult()
     network_calls = 0
-    for _folder, paths in sorted(groups.items()):
+    plex_ctx: dict = {}  # server + music section, connected on first use
+
+    def _track_digest(paths: list[Path]) -> str | None:
+        """Fingerprint incomplete Plex candidates without reading audio data."""
+        digest = sha256()
+        for path in sorted(paths):
+            try:
+                stat = path.stat()
+            except OSError:
+                # A disappearing file or unavailable share must not poison the cache.
+                return None
+            digest.update(str(path).encode())
+            digest.update(
+                f"\0{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ino}\0".encode()
+            )
+        return digest.hexdigest()
+
+    def _plex_fallback(
+        folder: Path,
+        paths: list[Path],
+        path: Path,
+        title: str | None,
+        *,
+        need_art: bool,
+        need_year: bool,
+    ) -> tuple[bytes | None, int | None, bool]:
+        """Art and year Plex has for the album holding `path`, fetching only
+        what's needed. The third value is True when the lookup finished
+        without errors, so the folder can be recorded as looked up.
+
+        A config or connection problem turns the fallback off for the rest
+        of the run (`plex_error`); a failure for one album is recorded in
+        `plex_failed` and the run moves on.
+        """
+        if cfg is None or not cfg.plex_enabled or not title or result.plex_error:
+            return None, None, False
+        digest = None if refresh else _track_digest(paths)
+        if digest is not None and db.has_plex_art_lookup(str(folder), digest):
+            return None, None, False
+        from clickwheel import plex as _plex
+
+        if not plex_ctx:
+            try:
+                _require_plex_config(cfg)
+                server = _connect_plex(cfg)
+                section = _plex.find_music_section(server, cfg.plex_library_name)
+            except Exception as exc:
+                result.plex_error = str(exc)
+                return None, None, False
+            plex_ctx["server"], plex_ctx["section"] = server, section
+        try:
+            plex_path = _plex.local_to_plex_path(
+                str(path), cfg.plex_path_remap_local, cfg.plex_path_remap_plex
+            )
+            plex_album = _plex.find_album_for_file(
+                plex_ctx["section"], plex_path, title
+            )
+        except _plex.PlexConfigInvalidError as exc:
+            result.plex_error = str(exc)
+            return None, None, False
+        except Exception as exc:  # one album's problem: record it, keep going
+            result.plex_failed.append(f"{path.parent.name}: {exc}")
+            return None, None, False
+        if plex_album is None:
+            return None, None, True
+        plex_year = _plex.album_year(plex_album) if need_year else None
+        plex_art = None
+        if need_art:
+            # A failed cover download keeps the year and leaves the folder
+            # unrecorded, so the next run tries the cover again.
+            try:
+                plex_art = _plex.download_album_art(plex_album)
+            except (OSError, HTTPException) as exc:
+                # HTTPException covers a cover response cut off mid-download
+                # (IncompleteRead), which isn't an OSError.
+                result.plex_failed.append(f"{path.parent.name}: {exc}")
+                return None, plex_year, False
+        return plex_art, plex_year, True
+
+    for folder, paths in sorted(groups.items()):
         meta = None
+        rep_path = paths[0]
         for p in paths:
             meta = scan_file(p)
             if meta and meta.get("album"):
+                rep_path = p
                 break
         album = (meta or {}).get("album")
         artist = (meta or {}).get("album_artist") or (meta or {}).get("artist")
         if not album or not artist:
             continue
+        rep_title = (meta or {}).get("title")
 
         result.albums_seen += 1
         if on_album:
@@ -874,13 +971,15 @@ def apply_cloud_artwork(
         # Cache lookup. A cached `unmatched` row is authoritative
         # until the user passes --refresh-mb.
         cached = None if refresh else db.get_mb_match(artist, album)
+        match_mbid: str | None = None
+        match_year: int | None = None
         if cached:
             result.cache_hits += 1
             if cached["status"] == "unmatched":
                 result.unmatched.append(f"{artist} — {album}")
-                continue
-            match_mbid = cached["mbid"]
-            match_year = cached["year"]
+            else:
+                match_mbid = cached["mbid"]
+                match_year = cached["year"]
         else:
             result.cache_misses += 1
             # MusicBrainz asks for <=1 req/s. Rate-limit only the
@@ -895,19 +994,46 @@ def apply_cloud_artwork(
             if match is None:
                 db.save_mb_match(artist, album, mbid=None, year=None)
                 result.unmatched.append(f"{artist} — {album}")
-                continue
-            match_mbid = match.mbid
-            match_year = match.year
-            db.save_mb_match(artist, album, mbid=match_mbid, year=match_year)
-
-        result.albums_matched += 1
+            else:
+                match_mbid = match.mbid
+                match_year = match.year
+                db.save_mb_match(artist, album, mbid=match_mbid, year=match_year)
 
         art: bytes | None = None
-        try:
-            art = artwork.fetch_front_cover(match_mbid)
-        except artwork.ArtworkLookupError:
-            result.art_fetch_failed.append(f"{artist} — {album}")
+        if match_mbid:
+            result.albums_matched += 1
+            try:
+                art = artwork.fetch_front_cover(match_mbid)
+            except artwork.ArtworkLookupError:
+                result.art_fetch_failed.append(f"{artist} — {album}")
 
+        # Plex fallback for whatever MusicBrainz couldn't supply.
+        art_from_plex = year_from_plex = False
+        plex_art: bytes | None = None
+        plex_year: int | None = None
+        plex_looked_up = False
+        if art is None or match_year is None:
+            plex_art, plex_year, plex_looked_up = _plex_fallback(
+                folder,
+                paths,
+                rep_path,
+                rep_title,
+                need_art=art is None,
+                need_year=match_year is None,
+            )
+            if art is None and plex_art:
+                art, art_from_plex = plex_art, True
+            if match_year is None and plex_year:
+                match_year, year_from_plex = plex_year, True
+        plex_found = plex_art is not None or plex_year is not None
+
+        if art is None and match_year is None:
+            if plex_looked_up and (digest := _track_digest(paths)):
+                db.save_plex_art_lookup(str(folder), digest, found=False)
+            continue
+
+        plex_wrote = False
+        write_failures_before = len(result.write_failed)
         for p in paths:
             # A file indexed at scan time may have vanished by now
             # (download tools that move/delete temp files, manual
@@ -924,6 +1050,17 @@ def apply_cloud_artwork(
                 continue
             result.art_embedded += int(art_done)
             result.years_set += int(year_done)
+            plex_wrote |= (art_done and art_from_plex) or (year_done and year_from_plex)
+        if plex_wrote:
+            result.plex_filled.append(f"{artist} — {album}")
+        # Record the lookup only once every file took the write, so a
+        # folder with a failed write gets Plex's data again next run.
+        if (
+            plex_looked_up
+            and len(result.write_failed) == write_failures_before
+            and (digest := _track_digest(paths))
+        ):
+            db.save_plex_art_lookup(str(folder), digest, found=plex_found)
 
     return result
 

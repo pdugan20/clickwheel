@@ -162,7 +162,7 @@ def fix(
     refresh_mb: bool = typer.Option(
         False,
         "--refresh-mb",
-        help="Re-query MusicBrainz, ignoring the cache. "
+        help="Re-query MusicBrainz and the Plex fallback, ignoring the cache. "
         "Use after a known-bad cached match.",
     ),
     refresh_genres: bool = typer.Option(
@@ -184,7 +184,7 @@ def fix(
         info(f"  Target: {target}")
         info("  Steps: repair albumartist, fetch art + year, fetch genres")
         if refresh_mb:
-            info("  MusicBrainz cache: will be cleared before lookups")
+            info("  MusicBrainz and Plex caches: will be cleared before lookups")
         if refresh_genres:
             info("  Genre cache: will be cleared before lookups")
         return
@@ -1588,7 +1588,8 @@ def _run_fix(
     2. **Cloud artwork + release years** (`actions.apply_cloud_artwork`)
        — MusicBrainz lookup + Cover Art Archive fetch, with a
        `mb_matches` cache and a per-album skip when the index says
-       everything's already complete.
+       everything's already complete. When Plex is configured, whatever
+       MusicBrainz can't supply falls back to Plex's album art and year.
     3. **Cloud genres** (`actions.apply_cloud_genres`) — Last.fm
        top-tag lookup via pylast, with a `genre_matches` cache and a
        per-album skip when every track already has a genre.
@@ -1629,7 +1630,11 @@ def _run_fix(
         # Step 2: artwork + year via MusicBrainz / Cover Art Archive.
         if refresh_mb:
             cleared = db.clear_mb_cache()
-            dim(f"  Cleared {cleared} cached MusicBrainz match(es).")
+            cleared_plex = db.clear_plex_art_cache()
+            dim(
+                f"  Cleared {cleared} cached MusicBrainz match(es) and "
+                f"{cleared_plex} Plex lookup(s)."
+            )
         status("Step 2/3: Fetching album art + dates from MusicBrainz...")
         try:
             art = actions.apply_cloud_artwork(
@@ -1637,6 +1642,7 @@ def _run_fix(
                 target_path,
                 refresh=refresh_mb,
                 on_album=lambda a: dim(f"  {a}"),
+                cfg=cfg,
             )
             confirm(
                 f"  {art.albums_matched}/{art.albums_seen} albums matched "
@@ -1648,6 +1654,18 @@ def _run_fix(
                 f"album(s) · {art.cache_hits} cache hit(s), "
                 f"{art.cache_misses} MB lookup(s)"
             )
+            if art.plex_filled:
+                confirm(
+                    f"  Filled from Plex ({len(art.plex_filled)}): "
+                    + ", ".join(art.plex_filled)
+                )
+            if art.plex_error:
+                warn(f"  Plex fallback skipped: {art.plex_error}")
+            if art.plex_failed:
+                warn(
+                    f"  Plex lookup failed for {len(art.plex_failed)} album(s), "
+                    "e.g. " + art.plex_failed[0]
+                )
             if art.unmatched:
                 warn("  No MusicBrainz match: " + ", ".join(art.unmatched))
             if art.art_fetch_failed:

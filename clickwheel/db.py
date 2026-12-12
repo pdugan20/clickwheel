@@ -97,6 +97,21 @@ CREATE TABLE IF NOT EXISTS genre_matches (
     PRIMARY KEY (artist, album)
 );
 
+-- Album folders the `fix` Plex fallback has already looked up, with a
+-- digest of the tracks after tagging and whether Plex supplied what
+-- was missing. Keyed by folder because fix works one folder at a time (a
+-- two-disc album can span two folders). Later fix runs skip a folder's Plex
+-- lookup while its files are unchanged, so an unchanged library makes no
+-- Plex calls. Folders with a Plex error or a failed file write aren't
+-- recorded, so they're retried. Cleared by `clickwheel fix --refresh-mb`.
+-- CREATE IF NOT EXISTS covers existing DBs, so no _migrate() entry is needed.
+CREATE TABLE IF NOT EXISTS plex_art_lookups (
+    folder TEXT PRIMARY KEY,
+    tracks_digest TEXT NOT NULL,
+    found INTEGER NOT NULL,
+    fetched_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 -- FLAC→MP3 transcode cache. Maps a source FLAC path (+ its mtime at
 -- conversion time) to the MP3 written under cfg.transcode_dir. A re-run of
 -- `clickwheel convert` skips a source whose mtime is unchanged and whose
@@ -383,6 +398,40 @@ class Database:
         """Drop every cached MB match. Returns the number of rows
         removed. Called by `clickwheel fix --refresh-mb`."""
         cur = self.conn.execute("DELETE FROM mb_matches")
+        self.conn.commit()
+        return cur.rowcount
+
+    def has_plex_art_lookup(self, folder: str, tracks_digest: str) -> bool:
+        """True if the `fix` Plex fallback already looked up this folder
+        while it held the same tracks."""
+        row = self.conn.execute(
+            "SELECT 1 FROM plex_art_lookups WHERE folder = ? AND tracks_digest = ?",
+            (folder, tracks_digest),
+        ).fetchone()
+        return row is not None
+
+    def save_plex_art_lookup(
+        self, folder: str, tracks_digest: str, *, found: bool
+    ) -> None:
+        """Record a completed Plex fallback lookup. `found` is whether Plex
+        had what the folder was missing."""
+        self.conn.execute(
+            """
+            INSERT INTO plex_art_lookups (folder, tracks_digest, found)
+            VALUES (?, ?, ?)
+            ON CONFLICT(folder) DO UPDATE SET
+                tracks_digest = excluded.tracks_digest,
+                found = excluded.found,
+                fetched_at = CURRENT_TIMESTAMP
+            """,
+            (folder, tracks_digest, int(found)),
+        )
+        self.conn.commit()
+
+    def clear_plex_art_cache(self) -> int:
+        """Forget every Plex fallback lookup. Returns the number of rows
+        removed. Called by `clickwheel fix --refresh-mb`."""
+        cur = self.conn.execute("DELETE FROM plex_art_lookups")
         self.conn.commit()
         return cur.rowcount
 

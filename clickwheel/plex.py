@@ -259,3 +259,42 @@ def set_playlist_summary(playlist: Playlist, summary: str) -> None:
     Plex playlist. Raises plexapi's own exceptions on network/auth errors.
     """
     playlist.editSummary(summary)
+
+
+def find_album_for_file(section: MusicSection, plex_path: str, title: str) -> Any:
+    """Return the Plex album holding the track at `plex_path`, or None.
+
+    Finds the track by title and then confirms it by file path, so two
+    songs with the same name on different albums can't be confused.
+    Paths are compared in Unicode NFC form because macOS SMB mounts and
+    Plex can disagree on accented names.
+    """
+    import unicodedata
+
+    want = unicodedata.normalize("NFC", plex_path)
+    for track in section.searchTracks(title=title):
+        locs = [unicodedata.normalize("NFC", loc) for loc in (track.locations or [])]
+        if want in locs:
+            return track.album()
+    return None
+
+
+def album_year(album: Any) -> int | None:
+    """The album's year, falling back to the year of its release date."""
+    year = getattr(album, "year", None)
+    if not year:
+        release_date = getattr(album, "originallyAvailableAt", None)
+        year = getattr(release_date, "year", None)
+    return int(year) if year else None
+
+
+def download_album_art(album: Any) -> bytes | None:
+    """Download the album's cover from Plex, or return None if it has none.
+    Raises OSError (including urllib's URLError) if the download fails."""
+    from urllib.request import urlopen
+
+    if not getattr(album, "thumb", None):
+        return None
+    # thumbUrl is the full cover URL, with the token, on this server.
+    with urlopen(album.thumbUrl, timeout=30) as resp:
+        return resp.read() or None
