@@ -131,16 +131,19 @@ EXPECTED_WEB_OVERRIDES = {
     "brace-expansion@<2": "1.1.21",
     "brace-expansion@>=5": "5.0.12",
     "fast-uri": "3.1.9",
-    "ip-address": "10.4.0",
+    "ip-address": "10.7.7",
     "js-yaml@>=4": "4.3.2",
     "nanoid": "3.3.18",
     "postcss": "8.5.26",
+    "minimatch@>=10": "11.0.10",
 }
 EXPECTED_WEB_OVERRIDE_TARGETS = {
     "brace-expansion": {"1.1.21", "5.0.12"},
     "fast-uri": "3.1.9",
-    "ip-address": "10.4.0",
+    "ip-address": "10.7.7",
     "js-yaml": "4.3.2",
+    # eslint 9 still depends on minimatch 3, which the advisories don't cover.
+    "minimatch": {"3.1.5", "11.0.10"},
     "nanoid": "3.3.18",
     "postcss": "8.5.26",
 }
