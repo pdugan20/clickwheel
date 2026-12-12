@@ -1655,6 +1655,11 @@ def _run_fix(
                     "  Cover Art Archive unreachable — rerun `fix` to retry: "
                     + ", ".join(art.art_fetch_failed)
                 )
+            if art.write_failed:
+                warn(
+                    f"  Couldn't write {len(art.write_failed)} file(s) "
+                    "(check permissions), e.g. " + art.write_failed[0]
+                )
         except Exception as exc:
             warn(f"  Artwork step failed: {exc}")
             failed += 1

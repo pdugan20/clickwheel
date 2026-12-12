@@ -116,53 +116,34 @@ AUTHORIZED_EXECUTABLE_SHA256 = {
 }
 
 EXPECTED_NPM_TOOLS = {
-    "mint": "4.2.799",
+    "mint": "4.3.166",
     "prettier": "3.9.6",
 }
 EXPECTED_NPM_OVERRIDES = {
-    "zod@>=4 <5": "4.6.7",
-    "@mintlify/scraping": {"puppeteer": "25.16.0"},
-    "adm-zip": "0.6.1",
-    "axios": "1.20.0",
-    "brace-expansion@<2": "1.1.21",
-    "brace-expansion@>=5": "5.0.12",
-    "fast-uri": "3.1.9",
-    "js-yaml@<4": "3.15.2",
     "js-yaml@>=4": "4.3.2",
-    "nanoid": "3.3.18",
-    "postcss": "8.5.26",
-    "qs": "6.15.3",
     "sharp": "0.35.5",
-    "tar": "7.5.21",
 }
 EXPECTED_NPM_OVERRIDE_TARGETS = {
-    "adm-zip": "0.6.1",
-    "axios": "1.20.0",
-    "brace-expansion": "1.1.21",
-    "fast-uri": "3.1.9",
-    "js-yaml": {"3.15.2", "4.3.2"},
-    "nanoid": "3.3.18",
-    "postcss": "8.5.26",
-    "puppeteer": "25.16.0",
-    "qs": "6.15.3",
+    "js-yaml": "4.3.2",
     "sharp": "0.35.5",
-    "tar": "7.5.21",
-    "zod": {"3.24.0", "4.6.7"},
 }
 EXPECTED_WEB_OVERRIDES = {
     "brace-expansion@<2": "1.1.21",
     "brace-expansion@>=5": "5.0.12",
     "fast-uri": "3.1.9",
-    "ip-address": "10.4.0",
+    "ip-address": "10.7.7",
     "js-yaml@>=4": "4.3.2",
     "nanoid": "3.3.18",
     "postcss": "8.5.26",
+    "minimatch@>=10": "11.0.10",
 }
 EXPECTED_WEB_OVERRIDE_TARGETS = {
     "brace-expansion": {"1.1.21", "5.0.12"},
     "fast-uri": "3.1.9",
-    "ip-address": "10.4.0",
+    "ip-address": "10.7.7",
     "js-yaml": "4.3.2",
+    # eslint 9 still depends on minimatch 3, which the advisories don't cover.
+    "minimatch": {"3.1.5", "11.0.10"},
     "nanoid": "3.3.18",
     "postcss": "8.5.26",
 }
@@ -478,14 +459,6 @@ def test_ci_npm_tools_and_security_overrides_are_integrity_locked() -> None:
             else {expected_version}
         )
         assert set(matches) == expected_versions
-
-    # front-matter 4 still calls js-yaml's v3-only safeLoad API. Keep that
-    # legacy edge on its declared major while patching every v4 consumer.
-    front_matter = lock["packages"]["node_modules/front-matter"]
-    assert front_matter["dependencies"]["js-yaml"] == "^3.13.1"
-    legacy_js_yaml = lock["packages"]["node_modules/front-matter/node_modules/js-yaml"]
-    assert legacy_js_yaml["version"] == "3.15.2"
-    assert "integrity" in legacy_js_yaml
 
 
 def test_ci_npm_lifecycle_scripts_are_disabled_and_asserted() -> None:

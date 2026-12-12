@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import shutil
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -398,6 +399,7 @@ class ArtworkResult:
     years_set: int = 0  # track count
     unmatched: list[str] = field(default_factory=list)
     art_fetch_failed: list[str] = field(default_factory=list)
+    write_failed: list[str] = field(default_factory=list)  # file paths
     albums_skipped_complete: int = 0  # already had art + year, no MB call
     cache_hits: int = 0  # served from mb_matches, no MB call
     cache_misses: int = 0  # actually hit MusicBrainz
@@ -838,6 +840,8 @@ def apply_cloud_artwork(
     """
     from collections import defaultdict
 
+    from mutagen import MutagenError
+
     from clickwheel import artwork
     from clickwheel.library import find_audio_files, write_album_metadata
 
@@ -910,9 +914,13 @@ def apply_cloud_artwork(
             # library reorganization, SMB hiccups). Skip the write
             # rather than aborting the whole pass. `OSError` covers
             # `FileNotFoundError` and any SMB/network filesystem error.
+            # mutagen wraps I/O failures (e.g. a read-only file on an
+            # SMB share) in MutagenError, which is not an OSError, so
+            # catch both: one unwritable file must not abort the pass.
             try:
                 art_done, year_done = write_album_metadata(p, art=art, year=match_year)
-            except OSError:
+            except (OSError, MutagenError):
+                result.write_failed.append(str(p))
                 continue
             result.art_embedded += int(art_done)
             result.years_set += int(year_done)
@@ -2434,15 +2442,28 @@ def pull_playlist_from_plex(
         except _plex.PlexConfigInvalidError as exc:
             raise PlexNotConfiguredError(str(exc)) from exc
 
-        row = db.conn.execute(
-            "SELECT 1 FROM tracks WHERE path = ?", (local_path,)
-        ).fetchone()
-        if row is None:
+        # Plex reports paths NFC-normalized, but macOS (notably over SMB)
+        # hands the scanner NFD-decomposed names, so "Sinéad" can differ
+        # byte-for-byte between the two. Try each Unicode form.
+        found: str | None = None
+        for candidate in dict.fromkeys(
+            (
+                local_path,
+                unicodedata.normalize("NFD", local_path),
+                unicodedata.normalize("NFC", local_path),
+            )
+        ):
+            if db.conn.execute(
+                "SELECT 1 FROM tracks WHERE path = ?", (candidate,)
+            ).fetchone():
+                found = candidate
+                break
+        if found is None:
             unmatched.append(
                 {**pt, "local_path": local_path, "reason": "not_in_clickwheel_index"}
             )
             continue
-        matched_paths.append(local_path)
+        matched_paths.append(found)
 
     description = getattr(target, "summary", "") or ""
     db.save_playlist(name, matched_paths, description or None)
