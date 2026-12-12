@@ -162,7 +162,7 @@ def fix(
     refresh_mb: bool = typer.Option(
         False,
         "--refresh-mb",
-        help="Re-query MusicBrainz, ignoring the cache. "
+        help="Re-query MusicBrainz and the Plex fallback, ignoring the cache. "
         "Use after a known-bad cached match.",
     ),
     refresh_genres: bool = typer.Option(
@@ -184,7 +184,7 @@ def fix(
         info(f"  Target: {target}")
         info("  Steps: repair albumartist, fetch art + year, fetch genres")
         if refresh_mb:
-            info("  MusicBrainz cache: will be cleared before lookups")
+            info("  MusicBrainz and Plex caches: will be cleared before lookups")
         if refresh_genres:
             info("  Genre cache: will be cleared before lookups")
         return
@@ -1630,7 +1630,11 @@ def _run_fix(
         # Step 2: artwork + year via MusicBrainz / Cover Art Archive.
         if refresh_mb:
             cleared = db.clear_mb_cache()
-            dim(f"  Cleared {cleared} cached MusicBrainz match(es).")
+            cleared_plex = db.clear_plex_art_cache()
+            dim(
+                f"  Cleared {cleared} cached MusicBrainz match(es) and "
+                f"{cleared_plex} Plex lookup(s)."
+            )
         status("Step 2/3: Fetching album art + dates from MusicBrainz...")
         try:
             art = actions.apply_cloud_artwork(

@@ -33,7 +33,8 @@ A three-step pipeline:
 2. **MusicBrainz**: fetch missing cover art and release year. If
    [Plex](/guides/plex) is set up, albums MusicBrainz can't match, or that
    it has no year or cover for, fall back to the art and year Plex already
-   has. These Plex lookups aren't cached.
+   has. Each album is looked up in Plex once. `--refresh-mb` clears both
+   caches.
 3. **Last.fm**: fetch genres (needs a Last.fm API key).
 
 All three steps are index-driven (no filesystem walks for already-clean state)

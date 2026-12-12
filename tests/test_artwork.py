@@ -836,3 +836,55 @@ def test_apply_cloud_artwork_plex_disabled_never_connects(
     assert connects == []
     assert writes == {}
     assert result.plex_filled == []
+
+
+def test_apply_cloud_artwork_plex_lookup_runs_once_per_album(
+    tmp_path, tmp_db: Database, monkeypatch
+):
+    """An album Plex was already asked about isn't looked up again on the
+    next run, whether or not Plex had anything. `refresh=True` (from
+    `fix --refresh-mb`) looks it up again."""
+    _, _, lookups = _plex_fallback_setup(
+        tmp_path,
+        monkeypatch,
+        {"Has Data": None, "Nothing": None},
+        lambda plex_path: (
+            (_PLEX_ART, 1977) if "Has Data" in plex_path else (None, None)
+        ),
+    )
+    cfg = _plex_cfg(tmp_path)
+
+    actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=cfg)
+    assert lookups == ["Has Data", "Nothing"]
+
+    actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=cfg)
+    assert lookups == ["Has Data", "Nothing"]
+
+    actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=cfg, refresh=True)
+    assert lookups == ["Has Data", "Nothing", "Has Data", "Nothing"]
+
+
+def test_apply_cloud_artwork_plex_errors_are_retried(
+    tmp_path, tmp_db: Database, monkeypatch
+):
+    """A Plex error for an album isn't recorded, so the next run asks
+    again."""
+    failures = ["boom"]
+
+    def lookup(plex_path):
+        if failures:
+            raise RuntimeError(failures.pop())
+        return (_PLEX_ART, 1977)
+
+    writes, _, lookups = _plex_fallback_setup(
+        tmp_path, monkeypatch, {"A": None}, lookup
+    )
+    cfg = _plex_cfg(tmp_path)
+
+    first = actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=cfg)
+    assert first.plex_failed == ["A: boom"]
+
+    second = actions.apply_cloud_artwork(tmp_db, tmp_path, cfg=cfg)
+    assert lookups == ["A", "A"]
+    assert writes == {"A": (_PLEX_ART, 1977)}
+    assert second.plex_filled == ["Artist — A"]

@@ -276,6 +276,7 @@ def album_art_and_year_for_file(
     Plex can disagree on accented names.
     """
     import unicodedata
+    from urllib.request import urlopen
 
     want = unicodedata.normalize("NFC", plex_path)
     for track in section.searchTracks(title=title):
@@ -289,8 +290,8 @@ def album_art_and_year_for_file(
             year = getattr(oaa, "year", None)
         art = None
         if getattr(album, "thumb", None):
-            resp = plex._session.get(album.thumbUrl, timeout=30)
-            if resp.ok and resp.content:
-                art = resp.content
+            # thumbUrl is the full cover URL, with the token, on this server.
+            with urlopen(album.thumbUrl, timeout=30) as resp:
+                art = resp.read() or None
         return art, (int(year) if year else None)
     return None, None

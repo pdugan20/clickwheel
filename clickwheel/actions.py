@@ -845,7 +845,10 @@ def apply_cloud_artwork(
     When `cfg` has Plex enabled, albums that MusicBrainz couldn't fully
     supply (no match, no year, or no cover) fall back to the album art
     and year Plex already has. Plex-filled albums are listed in
-    `plex_filled`.
+    `plex_filled`. Each album is looked up in Plex once: the outcome is
+    recorded in `plex_art_lookups`, and later runs skip the lookup unless
+    `refresh=True`. Connection and lookup errors aren't recorded, so the
+    next run retries them.
     """
     from collections import defaultdict
 
@@ -863,7 +866,7 @@ def apply_cloud_artwork(
     plex_ctx: dict = {}  # server + music section, connected on first use
 
     def _plex_fallback(
-        path: Path, title: str | None
+        path: Path, title: str | None, artist: str, album: str
     ) -> tuple[bytes | None, int | None]:
         """Art and year Plex has for the album holding `path`.
 
@@ -872,6 +875,8 @@ def apply_cloud_artwork(
         `plex_failed` and the run moves on.
         """
         if cfg is None or not cfg.plex_enabled or not title or result.plex_error:
+            return None, None
+        if not refresh and db.has_plex_art_lookup(artist, album):
             return None, None
         from clickwheel import plex as _plex
 
@@ -888,9 +893,13 @@ def apply_cloud_artwork(
             plex_path = _plex.local_to_plex_path(
                 str(path), cfg.plex_path_remap_local, cfg.plex_path_remap_plex
             )
-            return _plex.album_art_and_year_for_file(
+            plex_art, plex_year = _plex.album_art_and_year_for_file(
                 plex_ctx["server"], plex_ctx["section"], plex_path, title
             )
+            db.save_plex_art_lookup(
+                artist, album, found=plex_art is not None or plex_year is not None
+            )
+            return plex_art, plex_year
         except _plex.PlexConfigInvalidError as exc:
             result.plex_error = str(exc)
         except Exception as exc:  # one album's problem: record it, keep going
@@ -962,7 +971,7 @@ def apply_cloud_artwork(
         # Plex fallback for whatever MusicBrainz couldn't supply.
         art_from_plex = year_from_plex = False
         if art is None or match_year is None:
-            plex_art, plex_year = _plex_fallback(rep_path, rep_title)
+            plex_art, plex_year = _plex_fallback(rep_path, rep_title, artist, album)
             if art is None and plex_art:
                 art, art_from_plex = plex_art, True
             if match_year is None and plex_year:
