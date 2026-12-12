@@ -572,3 +572,36 @@ def test_artwork_backfill_creates_missing_playlist(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert calls[0]["pc_file_paths"] == {11: str(tmp_path / "track.mp3")}
     assert [(p.name, p.track_ids) for p in calls[0]["playlists"]] == [("p", [11])]
+
+
+def test_cover_only_compares_playback_order(tmp_path, monkeypatch):
+    import pytest
+
+    from clickwheel import actions
+    from clickwheel.db import Database
+
+    pytest.importorskip("PIL.Image")
+    pytest.importorskip("numpy")
+    cfg, _, track = _artless_playlist(tmp_path, monkeypatch)
+    device = actions.require_ipod(cfg)
+    other = {**track, "title": "Two", "trackID": 8, "dbid": 12}
+    device["mhlt"].append(other)
+    items = [{"trackID": 8, "position": 1}, {"trackID": 7, "position": 0}]
+    device["mhlp"][0]["items"] = items
+    db = Database(cfg.db_path)
+    try:
+        path = str(tmp_path / "other.mp3")
+        db.upsert_track(
+            {"artist": "Artist", "album": "Album", "title": "Two", "path": path}
+        )
+        db.commit()
+        db.save_playlist("p", [str(tmp_path / "track.mp3"), path])
+        assert actions.compute_diff(cfg, db, "p").device_playlist_matches
+        assert items[0]["trackID"] == 8
+        # Equal or missing positions retain the stored order.
+        items[0]["position"] = 0
+        assert not actions.compute_diff(cfg, db, "p").device_playlist_matches
+        del items[0]["position"]
+        assert not actions.compute_diff(cfg, db, "p").device_playlist_matches
+    finally:
+        db.close()

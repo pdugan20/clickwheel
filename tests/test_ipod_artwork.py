@@ -296,3 +296,131 @@ def test_preserve_alternate_classic_thumbnail(backfill, alternate):
     entries = _read_existing_artwork(str(db), str(art))
     assert entries[old.mhii_link]["formats"][alternate] == pixels
     assert 1055 in entries[missing.mhii_link]["formats"]
+
+
+@pytest.mark.parametrize("filename", ["iTunesDB", "iTunesCDB"])
+def test_cover_only_preserves_database_bytes(backfill, monkeypatch, filename):
+    import struct
+    import zlib
+
+    from clickwheel.ipod import get_ipod_tracks, read_ipod
+    from clickwheel.ipod.itunesdb_writer.mhyp_writer import PlaylistInfo
+    from clickwheel.ipod.sync import write_ipod_db
+
+    control, old, missing, _ = backfill
+    mount = control.parent
+    monkeypatch.setattr(
+        "clickwheel.ipod.device_info.itdb_write_filename", lambda _: filename
+    )
+    old.media_type, old.user_id, old.composer = 8, 42, "Sample"
+    missing.album = "Different"
+    missing.composer = "Keep me too"
+    assert write_itunesdb(
+        str(mount),
+        [old, missing],
+        playlists=[PlaylistInfo(name="Books", track_ids=[2, 1])],
+        force_checksum=ChecksumType.NONE,
+        backup=False,
+    )
+
+    def payload():
+        data = (control / "iTunes" / filename).read_bytes()
+        body = data[struct.unpack_from("<I", data, 4)[0] :]
+        return zlib.decompress(body) if filename == "iTunesCDB" else body
+
+    def tracks():
+        return {t["dbid"]: t for t in get_ipod_tracks(read_ipod(mount))}
+
+    before = payload()
+    original = tracks()
+    assert original[1]["mediaType"] == 8
+    assert original[1]["userID"] == 42
+    assert original[1]["Composer"] == "Sample"
+    assert not original[2]["mhiiLink"]
+    source = {**original[2], "path": str(mount / "source.mp3")}
+    assert write_ipod_db(mount, [], artwork_sources=[source])
+    updated = tracks()
+    assert updated[2]["mhiiLink"] and updated[2]["artworkCount"] == 1
+    assert updated[1]["mediaType"] == 8
+    assert updated[1]["userID"] == 42
+    assert updated[1]["Composer"] == "Sample"
+    # Even unknown fields, track IDs and playlist chunks must survive unchanged.
+    expected = bytearray(before)
+    offset = 0
+    for _ in original:
+        offset = before.index(b"mhit", offset)
+        track = updated[struct.unpack_from("<Q", before, offset + 0x70)[0]]
+        struct.pack_into("<H", expected, offset + 0x7C, track["artworkCount"])
+        struct.pack_into("<I", expected, offset + 0x80, track["artworkSize"])
+        expected[offset + 0xA4] = 1
+        struct.pack_into("<I", expected, offset + 0x160, track["mhiiLink"])
+        offset += struct.unpack_from("<I", before, offset + 8)[0]
+    assert payload() == expected
+
+
+def test_cover_only_rejects_changed_track_list(backfill):
+    control, old, missing, _ = backfill
+    # The writer now sees only the old track on disk, unlike the caller's snapshot.
+    before = {p: p.read_bytes() for p in control.rglob("*") if p.is_file()}
+    assert not write_itunesdb(
+        str(control.parent),
+        [old, missing],
+        force_checksum=ChecksumType.NONE,
+        pc_file_paths={missing.dbid: str(control.parent / "source.mp3")},
+        require_artwork=True,
+    )
+    assert before == {p: p.read_bytes() for p in control.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("scheme", [3, 99])
+def test_cover_only_never_strips_existing_signature(backfill, monkeypatch, scheme):
+    import struct
+
+    from clickwheel.ipod.itunesdb_writer import mhbd_writer
+
+    control, old, _, _ = backfill
+    database = control / "iTunes" / "iTunesDB"
+    data = bytearray(database.read_bytes())
+    struct.pack_into("<H", data, 0x30, scheme)
+    database.write_bytes(data)
+    monkeypatch.setattr(
+        mhbd_writer, "detect_checksum_type", lambda _: ChecksumType.UNKNOWN
+    )
+    monkeypatch.setattr("clickwheel.ipod.device_info.get_firewire_id", lambda _: None)
+    before = {p: p.read_bytes() for p in control.rglob("*") if p.is_file()}
+    assert not write_itunesdb(
+        str(control.parent),
+        [old],
+        pc_file_paths={old.dbid: str(control.parent / "source.mp3")},
+        require_artwork=True,
+    )
+    assert before == {p: p.read_bytes() for p in control.rglob("*") if p.is_file()}
+
+
+def test_cover_only_handles_legacy_track_header(backfill):
+    import struct
+
+    from clickwheel.ipod.itunesdb_writer.mhbd_writer import _patch_track_artwork
+
+    control, old, _, _ = backfill
+    data = bytearray((control / "iTunes" / "iTunesDB").read_bytes())
+    track = data.index(b"mhit")
+    length = struct.unpack_from("<I", data, track + 4)[0]
+    del data[track + 0x9C : track + length]
+    struct.pack_into("<I", data, track + 4, 0x9C)
+    for chunk in (0, data.index(b"mhsd"), track):
+        total = struct.unpack_from("<I", data, chunk + 8)[0]
+        struct.pack_into("<I", data, chunk + 8, total - length + 0x9C)
+    old.artwork_size = 300
+    updated = _patch_track_artwork(bytes(data), [old])
+    assert struct.unpack_from("<I", updated, track + 0x80)[0] == 300
+    assert updated[track + 0x9C :] == data[track + 0x9C :]
+
+
+def test_cover_only_rejects_lost_image_mapping(backfill):
+    from clickwheel.ipod.itunesdb_writer.mhbd_writer import _patch_track_artwork
+
+    control, old, _, _ = backfill
+    old.mhii_link = 0
+    with pytest.raises(ValueError, match="artwork link"):
+        _patch_track_artwork((control / "iTunes" / "iTunesDB").read_bytes(), [old])

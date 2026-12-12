@@ -610,6 +610,66 @@ def _commit_databases(temp_path: str, itdb_path: str, staged: Optional[str]) -> 
         logger.warning("Could not clean up stale thumbnails in %s", artwork)
 
 
+def _patch_track_artwork(source: bytes, tracks: list[TrackInfo]) -> bytearray:
+    """Patch the existing track headers without serializing the library again.
+
+    ArtworkDB may reassign image IDs even for previously linked tracks. Match
+    the entire snapshot by persistent ID before installing either database.
+    """
+    from clickwheel.ipod.itunesdb_parser.parser import _decompress_itunescdb
+
+    if len(source) < 0xA0 or struct.unpack_from('<I', source, 8)[0] != len(source):
+        raise ValueError("Incomplete iTunesDB")
+    data = bytearray(_decompress_itunescdb(source))
+    pending = {track.dbid: track for track in tracks}
+    if not pending or 0 in pending or len(pending) != len(tracks):
+        raise ValueError("Missing or duplicate track IDs")
+
+    def header(offset, limit, magic, minimum):
+        if offset + minimum > limit or data[offset:offset + 4] != magic:
+            raise ValueError(f"Invalid {magic!r} chunk")
+        size, total = struct.unpack_from('<II', data, offset + 4)
+        if not minimum <= size <= limit - offset:
+            raise ValueError(f"Invalid {magic!r} header length")
+        if magic != b'mhlt' and not size <= total <= limit - offset:
+            raise ValueError(f"Invalid {magic!r} length")
+        return size, total
+
+    dataset, end = header(0, len(data), b'mhbd', 0xA0)
+    for _ in range(struct.unpack_from('<I', data, 0x14)[0]):
+        size, total = header(dataset, end, b'mhsd', 16)
+        limit = dataset + total
+        if struct.unpack_from('<I', data, dataset + 12)[0] == 1:
+            offset = dataset + size
+            list_size, count = header(offset, limit, b'mhlt', 12)
+            if count != len(tracks) or not pending:
+                raise ValueError("Unexpected track list")
+            offset += list_size
+            for _ in range(count):
+                length, span = header(offset, limit, b'mhit', 0x9C)
+                dbid = struct.unpack_from('<Q', data, offset + 0x70)[0]
+                track = pending.pop(dbid, None)
+                if track is None:
+                    raise ValueError("Track IDs changed during artwork update")
+                if track.mhii_link:
+                    struct.pack_into('<H', data, offset + 0x7C, track.artwork_count)
+                    struct.pack_into('<I', data, offset + 0x80, track.artwork_size)
+                    if length >= 0xF4:
+                        data[offset + 0xA4] = 1
+                    # Earlier devices look up artwork by song ID alone.
+                    if length >= 0x184:
+                        struct.pack_into('<I', data, offset + 0x160, track.mhii_link)
+                elif length >= 0x184 and struct.unpack_from('<I', data, offset + 0x160)[0]:
+                    raise ValueError("Missing replacement for existing artwork link")
+                offset += span
+            if offset != limit:
+                raise ValueError("Inconsistent track list length")
+        dataset = limit
+    if pending or dataset != end:
+        raise ValueError("Incomplete iTunesDB datasets")
+    return data
+
+
 def write_itunesdb(
     ipod_path: str,
     tracks: List[TrackInfo],
@@ -718,6 +778,13 @@ def _write_itunesdb(
         except Exception:
             pass
 
+    if require_artwork:
+        if not existing_itdb or not pc_file_paths:
+            return False
+        # Cover-only sync must not migrate the library to another filename.
+        itdb_path = existing_itdb_path
+        db_filename = os.path.basename(itdb_path)
+
     # Also read reference iTunesDB if provided
     reference_itdb = None
     if reference_itdb_path and os.path.exists(reference_itdb_path):
@@ -734,7 +801,7 @@ def _write_itunesdb(
     # Extract reference info to copy device-specific fields
     reference_info = None
     source_itdb = reference_itdb or existing_itdb
-    if source_itdb and source_itdb[:4] == b'mhbd' and len(source_itdb) >= 244:
+    if not require_artwork and source_itdb and source_itdb[:4] == b'mhbd' and len(source_itdb) >= 244:
         # Decompress iTunesCDB payload if needed — the MHBD header is always
         # uncompressed, but MHSD children (needed for type extraction) are
         # in the zlib-compressed payload.
@@ -921,19 +988,28 @@ def _write_itunesdb(
         logger.debug("ART: pc_file_paths is %s — skipping ArtworkDB",
                      'None' if pc_file_paths is None else 'empty dict')
 
-    # Extract preserved MHSD blobs (Genius data, types 6+) from existing database
-    preserved_blobs: list[bytes] = []
-    if existing_itdb:
-        preserved_blobs = extract_preserved_mhsd_blobs(existing_itdb)
+    if require_artwork:
+        if not staged_art:
+            return False
+        try:
+            itdb_data = _patch_track_artwork(existing_itdb, tracks)
+        except (ValueError, struct.error) as e:
+            logger.error("Cannot safely update artwork: %s", e)
+            return False
+    else:
+        # Extract preserved MHSD blobs (Genius data, types 6+) from existing database
+        preserved_blobs: list[bytes] = []
+        if existing_itdb:
+            preserved_blobs = extract_preserved_mhsd_blobs(existing_itdb)
 
-    # Build database with reference info
-    itdb_data = bytearray(write_mhbd(
-        tracks, db_id, reference_info=reference_info,
-        playlists_type2=playlists, playlists_type5=smart_playlists,
-        preserved_mhsd_blobs=preserved_blobs,
-        capabilities=capabilities,
-        master_playlist_name=master_playlist_name,
-    ))
+        # Build database with reference info
+        itdb_data = bytearray(write_mhbd(
+            tracks, db_id, reference_info=reference_info,
+            playlists_type2=playlists, playlists_type5=smart_playlists,
+            preserved_mhsd_blobs=preserved_blobs,
+            capabilities=capabilities,
+            master_playlist_name=master_playlist_name,
+        ))
 
     # ── Compress for iTunesCDB if needed ──────────────────────────────
     #   MUST happen BEFORE checksum — the iPod firmware verifies the hash
@@ -952,6 +1028,9 @@ def _write_itunesdb(
         cdb_buf = bytearray(itdb_data[:hdr_len]) + bytearray(compressed)
         # Patch total_length to compressed file size
         struct.pack_into('<I', cdb_buf, 8, len(cdb_buf))
+        # The filename fallback can select compression without known capabilities.
+        # Mark the stream for the reader in that case too.
+        struct.pack_into('<I', cdb_buf, 0x0C, 2)
         # Set unk_0xA8 = 1 to indicate compressed payload (per libgpod)
         struct.pack_into('<H', cdb_buf, 0xA8, 1)
         logger.info("Compressed %d -> %d bytes for iTunesCDB (level 1)",
@@ -1007,6 +1086,9 @@ def _write_itunesdb(
                 signature = _hash_generate(sha1, hash_dict['iv'], hash_dict['rndpart'])
                 itdb_data[0x72:0x72 + 46] = signature
                 logger.debug("HASH72 signature written first (hash58 depends on it)")
+            elif staged_art:
+                logger.error("Cannot preserve the existing HASH72 signature")
+                return False
 
         # Step 2: Write HASH58 (HMAC-SHA1 using key derived from device FireWire GUID)
         # Try to get FireWire ID from parameter, SysInfo, SysInfoExtended, or Windows registry
@@ -1132,6 +1214,10 @@ def _write_itunesdb(
         logger.error("Device requires an unsupported hashing scheme")
         return False
     else:
+        # Never downgrade a signed library when device detection is inconclusive.
+        if staged_art and existing_itdb and existing_itdb[0x30:0x32] != bytes(2):
+            logger.error("Cannot preserve the existing iTunesDB signature")
+            return False
         # ChecksumType.NONE or UNKNOWN - set hash_scheme to 0
         struct.pack_into('<H', itdb_data, 0x30, 0)
 
