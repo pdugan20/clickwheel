@@ -1627,7 +1627,9 @@ def compute_diff(cfg: Config, db: Database, playlist_name: str) -> Diff:
 
     playlist_set = {_track_key(t) for t in playlist_tracks}
     artless = {
-        _track_key(t) for t in ipod_tracks if t.get("dbid") and not t.get("mhiiLink")
+        _track_key(t)
+        for t in ipod_tracks
+        if t.get("dbid") and not t.get("mhiiLink") and not t.get("artworkBySongID")
     }
     sources = [
         t

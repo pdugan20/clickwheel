@@ -34,8 +34,8 @@ def _decompress_itunescdb(data: bytes) -> bytes:
     standard iTunesDB byte stream.  If it's already uncompressed, return
     as-is.
 
-    Detection: the mhbd header's ``unk_0x0C`` field is 2 for compressed-DB
-    capable devices, and the first byte after the header is 0x78 (zlib magic).
+    Check the device capability or the compression flag, then zlib magic.
+    Older files written without model information set only the flag.
     """
     if len(data) < 16 or data[:4] != b"mhbd":
         return data  # not even a valid mhbd
@@ -44,7 +44,9 @@ def _decompress_itunescdb(data: bytes) -> bytes:
     unk_0x0c = struct.unpack_from("<I", data, 0x0C)[0]
 
     # Quick check: is there a zlib stream immediately after the header?
-    if unk_0x0c != 2 or header_len >= len(data):
+    if not 0xAA <= header_len < len(data):
+        return data
+    if unk_0x0c != 2 and struct.unpack_from("<H", data, 0xA8)[0] != 1:
         return data
     if data[header_len] != 0x78:  # zlib magic byte
         return data

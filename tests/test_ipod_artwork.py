@@ -298,8 +298,11 @@ def test_preserve_alternate_classic_thumbnail(backfill, alternate):
     assert 1055 in entries[missing.mhii_link]["formats"]
 
 
-@pytest.mark.parametrize("filename", ["iTunesDB", "iTunesCDB"])
-def test_cover_only_preserves_database_bytes(backfill, monkeypatch, filename):
+@pytest.mark.parametrize(
+    ("filename", "fallback"),
+    [("iTunesDB", False), ("iTunesCDB", False), ("iTunesCDB", True)],
+)
+def test_cover_only_preserves_database_bytes(backfill, monkeypatch, filename, fallback):
     import struct
     import zlib
 
@@ -322,6 +325,13 @@ def test_cover_only_preserves_database_bytes(backfill, monkeypatch, filename):
         force_checksum=ChecksumType.NONE,
         backup=False,
     )
+
+    if fallback:
+        # Older writes with no model information set only the compression flag.
+        path = control / "iTunes" / filename
+        data = bytearray(path.read_bytes())
+        struct.pack_into("<I", data, 0x0C, 1)
+        path.write_bytes(data)
 
     def payload():
         data = (control / "iTunes" / filename).read_bytes()
@@ -397,7 +407,8 @@ def test_cover_only_never_strips_existing_signature(backfill, monkeypatch, schem
     assert before == {p: p.read_bytes() for p in control.rglob("*") if p.is_file()}
 
 
-def test_cover_only_handles_legacy_track_header(backfill):
+@pytest.mark.parametrize("short_database", [False, True])
+def test_cover_only_handles_legacy_track_header(backfill, short_database):
     import struct
 
     from clickwheel.ipod.itunesdb_writer.mhbd_writer import _patch_track_artwork
@@ -411,10 +422,19 @@ def test_cover_only_handles_legacy_track_header(backfill):
     for chunk in (0, data.index(b"mhsd"), track):
         total = struct.unpack_from("<I", data, chunk + 8)[0]
         struct.pack_into("<I", data, chunk + 8, total - length + 0x9C)
+    if short_database:
+        del data[0x68 : data.index(b"mhsd")]
+        struct.pack_into("<II", data, 4, 0x68, len(data))
+        struct.pack_into("<I", data, 0x10, 0x13)
+        track = data.index(b"mhit")
     old.artwork_size = 300
     updated = _patch_track_artwork(bytes(data), [old])
     assert struct.unpack_from("<I", updated, track + 0x80)[0] == 300
     assert updated[track + 0x9C :] == data[track + 0x9C :]
+
+    from clickwheel.ipod import parse_itunesdb
+
+    assert parse_itunesdb(io.BytesIO(updated))["mhlt"][0]["artworkBySongID"]
 
 
 def test_cover_only_rejects_lost_image_mapping(backfill):

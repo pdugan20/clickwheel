@@ -618,7 +618,7 @@ def _patch_track_artwork(source: bytes, tracks: list[TrackInfo]) -> bytearray:
     """
     from clickwheel.ipod.itunesdb_parser.parser import _decompress_itunescdb
 
-    if len(source) < 0xA0 or struct.unpack_from('<I', source, 8)[0] != len(source):
+    if len(source) < 0x68 or struct.unpack_from('<I', source, 8)[0] != len(source):
         raise ValueError("Incomplete iTunesDB")
     data = bytearray(_decompress_itunescdb(source))
     pending = {track.dbid: track for track in tracks}
@@ -635,7 +635,7 @@ def _patch_track_artwork(source: bytes, tracks: list[TrackInfo]) -> bytearray:
             raise ValueError(f"Invalid {magic!r} length")
         return size, total
 
-    dataset, end = header(0, len(data), b'mhbd', 0xA0)
+    dataset, end = header(0, len(data), b'mhbd', 0x68)
     for _ in range(struct.unpack_from('<I', data, 0x14)[0]):
         size, total = header(dataset, end, b'mhsd', 16)
         limit = dataset + total
@@ -1023,6 +1023,9 @@ def _write_itunesdb(
     if db_filename == "iTunesCDB":
         import zlib
         hdr_len = struct.unpack_from('<I', itdb_data, 4)[0]
+        if hdr_len < 0xAA:
+            logger.error("iTunesCDB header cannot store the compression flag")
+            return False
         payload = bytes(itdb_data[hdr_len:])
         compressed = zlib.compress(payload, 1)  # Z_BEST_SPEED — matches libgpod/iTunes
         cdb_buf = bytearray(itdb_data[:hdr_len]) + bytearray(compressed)
@@ -1068,6 +1071,12 @@ def _write_itunesdb(
             elif existing_scheme == 2:
                 checksum_type = ChecksumType.HASH72
                 logger.debug("Detected HASH72 from existing database")
+
+    if require_artwork and checksum_type not in (ChecksumType.NONE, ChecksumType.UNKNOWN):
+        required = 0xE4 if checksum_type == ChecksumType.HASHAB else 0xA0
+        if struct.unpack_from('<I', itdb_data, 4)[0] < required:
+            logger.error("Existing header cannot store the required signature")
+            return False
 
     if checksum_type == ChecksumType.HASH58:
         # iPod Classic requires HASH58 (and often HASH72 too)

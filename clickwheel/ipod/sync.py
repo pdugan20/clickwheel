@@ -312,7 +312,8 @@ def write_ipod_db(
                     (ti.title or ""),
                 )
                 existing_triple_to_dbid[triple] = ti.dbid
-                if not ti.mhii_link and ti.dbid and triple in spec_triple_to_path:
+                if (not ti.mhii_link and not t.get("artworkBySongID")
+                        and ti.dbid and triple in spec_triple_to_path):
                     pc_file_paths[ti.dbid] = spec_triple_to_path[triple]
                 tid = t.get("trackID")
                 if tid is not None and ti.dbid:

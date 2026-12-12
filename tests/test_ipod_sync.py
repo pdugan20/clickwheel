@@ -605,3 +605,22 @@ def test_cover_only_compares_playback_order(tmp_path, monkeypatch):
         assert not actions.compute_diff(cfg, db, "p").device_playlist_matches
     finally:
         db.close()
+
+
+def test_already_linked_legacy_cover_is_not_backfilled(tmp_path, monkeypatch):
+    import pytest
+
+    from clickwheel import actions
+    from clickwheel.db import Database
+
+    pytest.importorskip("PIL.Image")
+    pytest.importorskip("numpy")
+    cfg, _, track = _artless_playlist(tmp_path, monkeypatch)
+    track.update(artworkCount=1, hasArtwork=1, artworkBySongID=True)
+    db = Database(cfg.db_path)
+    try:
+        assert not actions.compute_diff(cfg, db, "p").artwork_sources
+        track["artworkBySongID"] = False
+        assert actions.compute_diff(cfg, db, "p").artwork_sources
+    finally:
+        db.close()
