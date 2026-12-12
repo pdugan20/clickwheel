@@ -261,14 +261,8 @@ def set_playlist_summary(playlist: Playlist, summary: str) -> None:
     playlist.editSummary(summary)
 
 
-def album_art_and_year_for_file(
-    plex: PlexServer,
-    section: MusicSection,
-    plex_path: str,
-    title: str,
-) -> tuple[bytes | None, int | None]:
-    """Look up the Plex album holding the track at `plex_path` and return
-    its (cover-art bytes, year). Either may be None.
+def find_album_for_file(section: MusicSection, plex_path: str, title: str) -> Any:
+    """Return the Plex album holding the track at `plex_path`, or None.
 
     Finds the track by title and then confirms it by file path, so two
     songs with the same name on different albums can't be confused.
@@ -276,22 +270,31 @@ def album_art_and_year_for_file(
     Plex can disagree on accented names.
     """
     import unicodedata
-    from urllib.request import urlopen
 
     want = unicodedata.normalize("NFC", plex_path)
     for track in section.searchTracks(title=title):
         locs = [unicodedata.normalize("NFC", loc) for loc in (track.locations or [])]
-        if want not in locs:
-            continue
-        album = track.album()
-        year = getattr(album, "year", None)
-        if not year:
-            oaa = getattr(album, "originallyAvailableAt", None)
-            year = getattr(oaa, "year", None)
-        art = None
-        if getattr(album, "thumb", None):
-            # thumbUrl is the full cover URL, with the token, on this server.
-            with urlopen(album.thumbUrl, timeout=30) as resp:
-                art = resp.read() or None
-        return art, (int(year) if year else None)
-    return None, None
+        if want in locs:
+            return track.album()
+    return None
+
+
+def album_year(album: Any) -> int | None:
+    """The album's year, falling back to the year of its release date."""
+    year = getattr(album, "year", None)
+    if not year:
+        release_date = getattr(album, "originallyAvailableAt", None)
+        year = getattr(release_date, "year", None)
+    return int(year) if year else None
+
+
+def download_album_art(album: Any) -> bytes | None:
+    """Download the album's cover from Plex, or return None if it has none.
+    Raises OSError (including urllib's URLError) if the download fails."""
+    from urllib.request import urlopen
+
+    if not getattr(album, "thumb", None):
+        return None
+    # thumbUrl is the full cover URL, with the token, on this server.
+    with urlopen(album.thumbUrl, timeout=30) as resp:
+        return resp.read() or None

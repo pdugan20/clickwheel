@@ -97,17 +97,17 @@ CREATE TABLE IF NOT EXISTS genre_matches (
     PRIMARY KEY (artist, album)
 );
 
--- Albums the `fix` Plex fallback has already looked up, with whether Plex
--- had art or a year for them. Later fix runs skip these albums' Plex
--- lookups, so an unchanged library makes no Plex calls. Errors aren't
--- recorded, so they're retried. Cleared by `clickwheel fix --refresh-mb`.
+-- Album folders the `fix` Plex fallback has already looked up, with
+-- whether Plex had what was missing. Keyed by folder because fix works one
+-- folder at a time (a two-disc album can span two folders). Later fix runs
+-- skip these folders' Plex lookups, so an unchanged library makes no Plex
+-- calls. Folders with a Plex error or a failed file write aren't recorded,
+-- so they're retried. Cleared by `clickwheel fix --refresh-mb`.
 -- CREATE IF NOT EXISTS covers existing DBs, so no _migrate() entry is needed.
 CREATE TABLE IF NOT EXISTS plex_art_lookups (
-    artist TEXT NOT NULL,
-    album TEXT NOT NULL,
+    folder TEXT PRIMARY KEY,
     found INTEGER NOT NULL,
-    fetched_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (artist, album)
+    fetched_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 -- FLAC→MP3 transcode cache. Maps a source FLAC path (+ its mtime at
@@ -399,26 +399,25 @@ class Database:
         self.conn.commit()
         return cur.rowcount
 
-    def has_plex_art_lookup(self, artist: str, album: str) -> bool:
-        """True if the `fix` Plex fallback already looked up this album."""
+    def has_plex_art_lookup(self, folder: str) -> bool:
+        """True if the `fix` Plex fallback already looked up this folder."""
         row = self.conn.execute(
-            "SELECT 1 FROM plex_art_lookups WHERE artist = ? AND album = ?",
-            (artist, album),
+            "SELECT 1 FROM plex_art_lookups WHERE folder = ?", (folder,)
         ).fetchone()
         return row is not None
 
-    def save_plex_art_lookup(self, artist: str, album: str, *, found: bool) -> None:
+    def save_plex_art_lookup(self, folder: str, *, found: bool) -> None:
         """Record a completed Plex fallback lookup. `found` is whether Plex
-        had art or a year for the album."""
+        had what the folder was missing."""
         self.conn.execute(
             """
-            INSERT INTO plex_art_lookups (artist, album, found)
-            VALUES (?, ?, ?)
-            ON CONFLICT(artist, album) DO UPDATE SET
+            INSERT INTO plex_art_lookups (folder, found)
+            VALUES (?, ?)
+            ON CONFLICT(folder) DO UPDATE SET
                 found = excluded.found,
                 fetched_at = CURRENT_TIMESTAMP
             """,
-            (artist, album, int(found)),
+            (folder, int(found)),
         )
         self.conn.commit()
 

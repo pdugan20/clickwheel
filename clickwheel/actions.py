@@ -845,10 +845,11 @@ def apply_cloud_artwork(
     When `cfg` has Plex enabled, albums that MusicBrainz couldn't fully
     supply (no match, no year, or no cover) fall back to the album art
     and year Plex already has. Plex-filled albums are listed in
-    `plex_filled`. Each album is looked up in Plex once: the outcome is
-    recorded in `plex_art_lookups`, and later runs skip the lookup unless
-    `refresh=True`. Connection and lookup errors aren't recorded, so the
-    next run retries them.
+    `plex_filled`. Each album folder is looked up in Plex once: after its
+    files are written, the folder is recorded in `plex_art_lookups`, and
+    later runs skip its lookup unless `refresh=True`. Folders with a Plex
+    error or a failed file write aren't recorded, so the next run retries
+    them.
     """
     from collections import defaultdict
 
@@ -866,18 +867,20 @@ def apply_cloud_artwork(
     plex_ctx: dict = {}  # server + music section, connected on first use
 
     def _plex_fallback(
-        path: Path, title: str | None, artist: str, album: str
-    ) -> tuple[bytes | None, int | None]:
-        """Art and year Plex has for the album holding `path`.
+        folder: Path, path: Path, title: str | None, *, need_art: bool, need_year: bool
+    ) -> tuple[bytes | None, int | None, bool]:
+        """Art and year Plex has for the album holding `path`, fetching only
+        what's needed. The third value is True when the lookup finished
+        without errors, so the folder can be recorded as looked up.
 
         A config or connection problem turns the fallback off for the rest
         of the run (`plex_error`); a failure for one album is recorded in
         `plex_failed` and the run moves on.
         """
         if cfg is None or not cfg.plex_enabled or not title or result.plex_error:
-            return None, None
-        if not refresh and db.has_plex_art_lookup(artist, album):
-            return None, None
+            return None, None, False
+        if not refresh and db.has_plex_art_lookup(str(folder)):
+            return None, None, False
         from clickwheel import plex as _plex
 
         if not plex_ctx:
@@ -887,26 +890,36 @@ def apply_cloud_artwork(
                 section = _plex.find_music_section(server, cfg.plex_library_name)
             except Exception as exc:
                 result.plex_error = str(exc)
-                return None, None
+                return None, None, False
             plex_ctx["server"], plex_ctx["section"] = server, section
         try:
             plex_path = _plex.local_to_plex_path(
                 str(path), cfg.plex_path_remap_local, cfg.plex_path_remap_plex
             )
-            plex_art, plex_year = _plex.album_art_and_year_for_file(
-                plex_ctx["server"], plex_ctx["section"], plex_path, title
+            plex_album = _plex.find_album_for_file(
+                plex_ctx["section"], plex_path, title
             )
-            db.save_plex_art_lookup(
-                artist, album, found=plex_art is not None or plex_year is not None
-            )
-            return plex_art, plex_year
         except _plex.PlexConfigInvalidError as exc:
             result.plex_error = str(exc)
+            return None, None, False
         except Exception as exc:  # one album's problem: record it, keep going
             result.plex_failed.append(f"{path.parent.name}: {exc}")
-        return None, None
+            return None, None, False
+        if plex_album is None:
+            return None, None, True
+        plex_year = _plex.album_year(plex_album) if need_year else None
+        plex_art = None
+        if need_art:
+            # A failed cover download keeps the year and leaves the folder
+            # unrecorded, so the next run tries the cover again.
+            try:
+                plex_art = _plex.download_album_art(plex_album)
+            except OSError as exc:
+                result.plex_failed.append(f"{path.parent.name}: {exc}")
+                return None, plex_year, False
+        return plex_art, plex_year, True
 
-    for _folder, paths in sorted(groups.items()):
+    for folder, paths in sorted(groups.items()):
         meta = None
         rep_path = paths[0]
         for p in paths:
@@ -970,17 +983,30 @@ def apply_cloud_artwork(
 
         # Plex fallback for whatever MusicBrainz couldn't supply.
         art_from_plex = year_from_plex = False
+        plex_art: bytes | None = None
+        plex_year: int | None = None
+        plex_looked_up = False
         if art is None or match_year is None:
-            plex_art, plex_year = _plex_fallback(rep_path, rep_title, artist, album)
+            plex_art, plex_year, plex_looked_up = _plex_fallback(
+                folder,
+                rep_path,
+                rep_title,
+                need_art=art is None,
+                need_year=match_year is None,
+            )
             if art is None and plex_art:
                 art, art_from_plex = plex_art, True
             if match_year is None and plex_year:
                 match_year, year_from_plex = plex_year, True
+        plex_found = plex_art is not None or plex_year is not None
 
         if art is None and match_year is None:
+            if plex_looked_up:
+                db.save_plex_art_lookup(str(folder), found=False)
             continue
 
         plex_wrote = False
+        write_failures_before = len(result.write_failed)
         for p in paths:
             # A file indexed at scan time may have vanished by now
             # (download tools that move/delete temp files, manual
@@ -1000,6 +1026,10 @@ def apply_cloud_artwork(
             plex_wrote |= (art_done and art_from_plex) or (year_done and year_from_plex)
         if plex_wrote:
             result.plex_filled.append(f"{artist} — {album}")
+        # Record the lookup only once every file took the write, so a
+        # folder with a failed write gets Plex's data again next run.
+        if plex_looked_up and len(result.write_failed) == write_failures_before:
+            db.save_plex_art_lookup(str(folder), found=plex_found)
 
     return result
 

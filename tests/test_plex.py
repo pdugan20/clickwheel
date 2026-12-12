@@ -743,7 +743,7 @@ def test_pull_playlist_missing_on_plex(
 
 
 # ---------------------------------------------------------------------------
-# album_art_and_year_for_file (Plex fallback for `fix`)
+# Plex album lookup, year and cover download (Plex fallback for `fix`)
 # ---------------------------------------------------------------------------
 
 
@@ -775,48 +775,42 @@ def _art_track(title: str, location: str, album: SimpleNamespace) -> SimpleNames
     return SimpleNamespace(title=title, locations=[location], album=lambda: album)
 
 
-def test_album_art_and_year_confirms_track_by_path(cover_downloads):
+def test_find_album_for_file_confirms_track_by_path():
     """Two tracks share a title; only the one at our file's path counts,
     even when the two paths differ only in Unicode normalization."""
     path = "/music/Sinéad O'Connor/I Do Not Want/01 Intro.flac"
-    other = SimpleNamespace(year=1999, thumb="/t/1", thumbUrl="http://plex/other")
-    wanted = SimpleNamespace(year=1990, thumb="/t/2", thumbUrl="http://plex/wanted")
+    other = SimpleNamespace(title="Other")
+    wanted = SimpleNamespace(title="Wanted")
     section = _ArtSection(
         [
             _art_track("Intro", "/music/Someone Else/Album/01 Intro.flac", other),
             _art_track("Intro", unicodedata.normalize("NFC", path), wanted),
         ]
     )
-    art, year = _plex.album_art_and_year_for_file(
-        SimpleNamespace(), section, unicodedata.normalize("NFD", path), "Intro"
+
+    album = _plex.find_album_for_file(
+        section, unicodedata.normalize("NFD", path), "Intro"
     )
 
-    assert (art, year) == (b"cover:http://plex/wanted", 1990)
-    assert cover_downloads == ["http://plex/wanted"]
+    assert album is wanted
 
 
-def test_album_art_and_year_falls_back_to_release_date(cover_downloads):
-    """No `year` on the album: use the release date's year. No thumb: no
-    art, and no download attempted."""
-    album = SimpleNamespace(
-        year=None, originallyAvailableAt=date(1987, 5, 1), thumb=None
-    )
-    section = _ArtSection([_art_track("Song", "/music/a.mp3", album)])
-
-    result = _plex.album_art_and_year_for_file(
-        SimpleNamespace(), section, "/music/a.mp3", "Song"
-    )
-
-    assert result == (None, 1987)
-    assert cover_downloads == []
-
-
-def test_album_art_and_year_no_track_at_path(cover_downloads):
+def test_find_album_for_file_no_track_at_path():
     section = _ArtSection([_art_track("Song", "/music/a.mp3", SimpleNamespace())])
 
-    result = _plex.album_art_and_year_for_file(
-        SimpleNamespace(), section, "/music/b.mp3", "Song"
-    )
+    assert _plex.find_album_for_file(section, "/music/b.mp3", "Song") is None
 
-    assert result == (None, None)
-    assert cover_downloads == []
+
+def test_album_year_falls_back_to_release_date():
+    assert _plex.album_year(SimpleNamespace(year=1990)) == 1990
+    album = SimpleNamespace(year=None, originallyAvailableAt=date(1987, 5, 1))
+    assert _plex.album_year(album) == 1987
+    assert _plex.album_year(SimpleNamespace(year=None)) is None
+
+
+def test_download_album_art(cover_downloads):
+    album = SimpleNamespace(thumb="/t/2", thumbUrl="http://plex/wanted")
+
+    assert _plex.download_album_art(album) == b"cover:http://plex/wanted"
+    assert _plex.download_album_art(SimpleNamespace(thumb=None)) is None
+    assert cover_downloads == ["http://plex/wanted"]
