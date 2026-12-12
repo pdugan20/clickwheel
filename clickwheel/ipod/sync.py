@@ -189,6 +189,7 @@ def write_ipod_db(
     copied_tracks: list[tuple[dict, str]],
     *,
     full_replace: bool = False,
+    artwork_sources: list[dict] | None = None,
     playlist_specs: "list[IpodPlaylistSpec] | None" = None,
     overwrite_playlist_names: set[str] | None = None,
     remove_track_locations: set[str] | None = None,
@@ -205,6 +206,8 @@ def write_ipod_db(
         ipod_mount: iPod mount point.
         copied_tracks: list of (clickwheel_track_dict, ipod_relative_path)
                        tuples for tracks just copied to the iPod.
+        artwork_sources: local records for a cover-only update. No playlist
+                         needs to be created or overwritten.
         full_replace: if True, write ONLY `copied_tracks` and clobber
                       existing tracks. Use only for deliberate
                       wipe-and-fill operations. **DEFAULT FALSE** — every
@@ -260,7 +263,11 @@ def write_ipod_db(
         new_track_infos.append(ti)
         new_locations.add(ti.location)
         if track.get("path"):
-            pc_file_paths[ti.track_id] = track["path"]
+            # Keyed by dbid: write_itunesdb's artwork step matches tracks
+            # to source files by dbid. track_id is still 0 here, so keying
+            # by it put every new track on key 0, which the artwork step
+            # drops, and no artwork was ever generated.
+            pc_file_paths[ti.dbid] = track["path"]
         triple = (
             (track.get("artist") or ""),
             (track.get("album") or ""),
@@ -273,6 +280,16 @@ def write_ipod_db(
     existing_playlists: list[dict] = []
 
     remove_locs = remove_track_locations or set()
+
+    # Source files for the playlist tracks, so tracks already on the iPod
+    # without artwork (e.g. copied before artwork worked) get it filled
+    # in when their playlist is synced again.
+    from clickwheel.actions import _track_key
+
+    sources = artwork_sources or [t for spec in playlist_specs or [] for t in spec.tracks]
+    spec_triple_to_path = {
+        _track_key(t): t["path"] for t in sources if t.get("path") and not t.get("missing_since")
+    }
 
     if not full_replace:
         try:
@@ -295,10 +312,16 @@ def write_ipod_db(
                     (ti.title or ""),
                 )
                 existing_triple_to_dbid[triple] = ti.dbid
+                if (not ti.mhii_link and not t.get("artworkBySongID")
+                        and ti.dbid and triple in spec_triple_to_path):
+                    pc_file_paths[ti.dbid] = spec_triple_to_path[triple]
                 tid = t.get("trackID")
                 if tid is not None and ti.dbid:
                     track_id_to_dbid[tid] = ti.dbid
         except Exception:
+            if artwork_sources:
+                logger.exception("Cannot read the existing library for artwork backfill")
+                return False
             logger.exception(
                 "Could not read existing iTunesDB for merge; writing only "
                 "newly-copied tracks (existing tracks would be orphaned)"
@@ -306,6 +329,9 @@ def write_ipod_db(
             track_id_to_dbid = {}
     else:
         track_id_to_dbid = {}
+
+    if artwork_sources and not pc_file_paths:
+        return False
 
     if not track_infos:
         logger.warning("No tracks to write to iTunesDB")
@@ -349,6 +375,9 @@ def write_ipod_db(
         if name in drop_names:
             continue  # explicitly being removed
         if raw.get("is_smart"):
+            if artwork_sources:
+                logger.error("Cannot preserve smart playlists during artwork-only sync")
+                return False
             # Smart playlists need their preferences/rules preserved to
             # remain functional. Punt on that for now — drop them rather
             # than write a broken stub. (Pre-existing user-created smart
@@ -372,6 +401,7 @@ def write_ipod_db(
             tracks=track_infos,
             pc_file_paths=pc_file_paths if pc_file_paths else None,
             playlists=all_playlists if all_playlists else None,
+            require_artwork=bool(artwork_sources),
         )
     except Exception:
         logger.exception("Failed to write iTunesDB")

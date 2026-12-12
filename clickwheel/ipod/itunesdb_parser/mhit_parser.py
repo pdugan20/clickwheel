@@ -349,6 +349,8 @@ def parse_trackItem(data, offset, header_length, chunk_length) -> dict:
     else:
         track["albumID"] = 0
         track["mhiiLink"] = 0
+        # These headers have no image-link field. Firmware uses the song ID.
+        track["artworkBySongID"] = bool(track["artworkCount"] and track["hasArtwork"] != 2)
 
     # ============================================================
     # Artist & composer links (added in header >= 0x248 / modern MHIT)

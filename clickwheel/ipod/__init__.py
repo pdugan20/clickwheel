@@ -130,6 +130,10 @@ def get_ipod_playlists(db: dict) -> list[dict]:
             if raw.get("isMaster"):
                 continue
             items = raw.get("items") or []
+            # MHOD-100 positions carry playback order. Older lists may omit
+            # them. Preserve file order for incomplete lists and tied positions.
+            if all(item.get("position") is not None for item in items):
+                items = sorted(items, key=lambda item: item["position"])
             result.append(
                 {
                     "name": raw.get("Title") or "",

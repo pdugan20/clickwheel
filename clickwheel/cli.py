@@ -858,7 +858,9 @@ def diff(
             rm_table.add_row(artist, album, title)
         print_table(rm_table)
 
-    if not d.to_add and not d.to_remove:
+    if d.artwork_sources:
+        info(f"Missing artwork on {len(d.artwork_sources)} tracks with local covers.")
+    elif not d.to_add and not d.to_remove:
         confirm("Your iPod matches this playlist.")
 
     db.close()
@@ -914,15 +916,20 @@ def sync(
     status(f"Syncing playlist '{playlist_name}' to iPod")
     info(
         f"  {len(d.to_add)} to add ({_fmt_size(d.add_size_bytes)}), "
-        f"{len(d.to_remove)} to remove"
+        f"{len(d.to_remove)} outside the playlist will be kept"
     )
+
+    if d.artwork_sources:
+        info(f"  Fill missing artwork for {len(d.artwork_sources)} tracks")
+        if not d.device_playlist_matches:
+            info(f"  Sync playlist '{playlist_name}' on the iPod")
 
     if dry_run:
         warn("Dry run — nothing was changed.")
         db.close()
         return
 
-    if not d.to_add and not d.to_remove:
+    if not d.to_add and not d.to_remove and not d.artwork_sources:
         confirm("Your iPod is up to date.")
         db.close()
         return
@@ -930,6 +937,21 @@ def sync(
     if not typer.confirm("Proceed with sync?", default=True):
         info("Cancelled.")
         db.close()
+        return
+
+    if not d.to_add and d.artwork_sources and d.device_playlist_matches:
+        try:
+            with spinner("Updating iPod artwork"):
+                updated = actions.backfill_ipod_artwork(cfg, d)
+        except (LibraryNotFoundError, IpodNotFoundError) as exc:
+            error(str(exc))
+            raise typer.Exit(1) from exc
+        finally:
+            db.close()
+        if not updated:
+            error("Could not update iPod artwork.")
+            raise typer.Exit(1)
+        success("iPod artwork updated.")
         return
 
     info("")
@@ -958,6 +980,13 @@ def sync(
             result = actions.sync_playlist(
                 cfg, db, playlist_name, diff=d, on_event=_on_event
             )
+    except actions.PlaylistConflictError as exc:
+        error(
+            f"Playlist '{exc.existing_name}' already exists on the iPod. "
+            "Choose a different playlist name."
+        )
+        db.close()
+        raise typer.Exit(1) from exc
     except LibraryNotFoundError as exc:
         error(str(exc))
         db.close()
