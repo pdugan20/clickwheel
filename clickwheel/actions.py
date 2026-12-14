@@ -10,6 +10,7 @@ error surface (typer.Exit, McpError, etc.).
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import time
@@ -631,6 +632,8 @@ def convert_tracks(
                 / (src.stem + ".mp3")
             )
 
+        dest = _fit_filename(dest)
+
         try:
             cur_mtime = src.stat().st_mtime
         except OSError:
@@ -660,6 +663,13 @@ def convert_tracks(
             if progress_callback:
                 progress_callback(i, total)
             continue
+        except OSError as e:
+            # One unwritable output (disk full, bad name) shouldn't abort
+            # the whole batch.
+            result.failed.append({"path": str(src), "reason": str(e)})
+            if progress_callback:
+                progress_callback(i, total)
+            continue
 
         scanned = scan_file(dest)
         if scanned:
@@ -674,6 +684,28 @@ def convert_tracks(
 
     db.commit()
     return result
+
+
+# macOS (APFS/HFS+) and most Linux filesystems cap a file name at 255 bytes.
+# Leave room for the ".part" suffix transcode_to_mp3 writes first.
+_MAX_NAME_BYTES = 240
+
+
+def _fit_filename(dest: Path) -> Path:
+    """Shorten `dest`'s file name if it's too long for the filesystem.
+
+    Some track titles (e.g. a multi-movement suite) make names over 255
+    bytes. Keep the start of the name and add a short hash of the full name
+    so the result stays unique and deterministic across runs.
+    """
+    name = dest.name
+    if len(name.encode("utf-8")) <= _MAX_NAME_BYTES:
+        return dest
+    suffix = dest.suffix
+    digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+    keep = _MAX_NAME_BYTES - len(suffix.encode()) - len(digest) - 3
+    stem = dest.stem.encode("utf-8")[:keep].decode("utf-8", "ignore").rstrip()
+    return dest.with_name(f"{stem} ~{digest}{suffix}")
 
 
 def library_stats(db: Database) -> dict:
