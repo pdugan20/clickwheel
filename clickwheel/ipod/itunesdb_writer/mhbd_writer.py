@@ -59,6 +59,7 @@ Cross-referenced against:
   - libgpod itdb_itunesdb.c: mk_mhbd() / parse_mhbd()
 """
 
+import re
 import struct
 import random
 import os
@@ -569,7 +570,10 @@ def _commit_databases(temp_path: str, itdb_path: str, staged: Optional[str]) -> 
 
     artwork = Path(itdb_path).parent.parent / "Artwork"
     artwork.mkdir(exist_ok=True)
-    thumbnails = sorted(p for p in Path(staged).iterdir() if p.suffix == ".ithmb")
+    # Only real thumbnail files: on a FAT iPod, macOS adds an AppleDouble
+    # "._F1028_1.ithmb" next to each one.
+    thumbnails = sorted(p for p in Path(staged).iterdir()
+                        if re.fullmatch(r"F\d+_\d+\.ithmb", p.name))
     if not thumbnails or not (Path(staged) / "ArtworkDB").is_file():
         raise OSError("Incomplete staged artwork")
     formats = {int(path.name[1:].split("_")[0]) for path in thumbnails}

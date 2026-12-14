@@ -129,6 +129,29 @@ def test_rollback_removes_new_thumbnail_and_restores_old_files(tmp_path):
     }
 
 
+def test_commit_ignores_macos_appledouble_files(tmp_path):
+    """macOS writes "._<name>" metadata files next to each file on a FAT iPod."""
+    pytest.importorskip("numpy")  # the commit's thumbnail cleanup needs it
+    from clickwheel.ipod.itunesdb_writer.mhbd_writer import _commit_databases
+
+    music = tmp_path / "iTunes"
+    music.mkdir()
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (music / "iTunesDB.tmp").write_bytes(b"new music")
+    for name in ("ArtworkDB", "F1028_1.ithmb", "._ArtworkDB", "._F1028_1.ithmb"):
+        (stage / name).write_bytes(b"new")
+
+    _commit_databases(
+        str(music / "iTunesDB.tmp"), str(music / "iTunesDB"), str(stage)
+    )
+    assert (music / "iTunesDB").read_bytes() == b"new music"
+    assert sorted(p.name for p in (tmp_path / "Artwork").iterdir()) == [
+        "ArtworkDB",
+        "F1028_1.ithmb",
+    ]
+
+
 @pytest.mark.parametrize(
     "failure", ["database", "pixels", "short", "missing", "invalid"]
 )
