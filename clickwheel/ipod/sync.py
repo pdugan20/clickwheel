@@ -3,12 +3,39 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 from pathlib import Path
 
 from clickwheel.ipod.itunesdb_writer import TrackInfo, write_itunesdb
 
 logger = logging.getLogger(__name__)
+
+# The iPod firmware won't play a track whose iTunesDB location is longer than
+# 55 characters (64 on older firmware). gnupod keeps locations to 49
+# characters for this reason, and so do we. See
+# https://lists.gnu.org/archive/html/bug-gnupod/2005-07/msg00010.html
+MAX_LOCATION_CHARS = 49
+
+
+def _ipod_file_name(folder: Path, src: Path) -> str:
+    """Pick an unused name in `folder` (an Fxx dir) that keeps the track's
+    location within MAX_LOCATION_CHARS: a counter, then as much of the end
+    of the source name as fits, with anything but ASCII letters and digits
+    turned into "_". E.g. "0_1_Bohemian_Rhapsody.mp3".
+    """
+    stem = re.sub(r"[^A-Za-z0-9]+", "_", src.stem).strip("_")
+    room = MAX_LOCATION_CHARS - len(f":iPod_Control:Music:{folder.name}/")
+    room -= len(src.suffix)
+    n = 0
+    while True:
+        tag = f"{n:x}_"
+        keep = max(room - len(tag), 0)
+        tail = stem[-keep:].lstrip("_") if keep else ""
+        name = tag + tail + src.suffix
+        if not (folder / name).exists():
+            return name
+        n += 1
 
 
 def track_to_trackinfo(track: dict, ipod_filename: str) -> TrackInfo:
@@ -66,11 +93,12 @@ def copy_tracks_to_ipod(
             continue
 
         subdir = f"F{i % 50:02d}"
-        dest = music_dir / subdir / src.name
+        name = _ipod_file_name(music_dir / subdir, src)
+        dest = music_dir / subdir / name
 
         try:
             shutil.copy(str(src), str(dest))
-            ipod_rel = f"{subdir}/{src.name}"
+            ipod_rel = f"{subdir}/{name}"
             copied.append((track, ipod_rel))
         except OSError:
             failed.append(track)

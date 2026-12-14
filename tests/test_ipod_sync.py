@@ -12,6 +12,8 @@ this test screams.
 
 from __future__ import annotations
 
+import pytest
+
 from clickwheel.ipod import sync as sync_module
 
 
@@ -624,3 +626,43 @@ def test_already_linked_legacy_cover_is_not_backfilled(tmp_path, monkeypatch):
         assert actions.compute_diff(cfg, db, "p").artwork_sources
     finally:
         db.close()
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "Queen - Greatest Hits - 01 - Bohemian Rhapsody.mp3",
+            "F00/0_1_Bohemian_Rhapsody.mp3",
+        ),
+        ("Beyonc\u00e9 \u2013 Halo.m4a", "F00/0_Beyonc_Halo.m4a"),
+    ],
+)
+def test_copy_tracks_keeps_ipod_locations_short(tmp_path, source, expected):
+    """The iPod won't play a track whose location is too long."""
+    src = tmp_path / "music" / source
+    src.parent.mkdir()
+    src.write_bytes(b"audio")
+
+    copied, failed = sync_module.copy_tracks_to_ipod([{"path": str(src)}], tmp_path)
+
+    assert failed == []
+    rel = copied[0][1]
+    assert rel == expected
+    assert len(":iPod_Control:Music:" + rel) <= sync_module.MAX_LOCATION_CHARS
+    assert (tmp_path / "iPod_Control" / "Music" / rel).read_bytes() == b"audio"
+
+
+def test_copy_tracks_never_overwrites_a_same_named_file(tmp_path):
+    """Same-named files from two syncs both land in F00 and must both survive."""
+    rels = []
+    for album in ("A", "B"):
+        src = tmp_path / album / "01 Intro.mp3"
+        src.parent.mkdir()
+        src.write_bytes(album.encode())
+        copied, _ = sync_module.copy_tracks_to_ipod([{"path": str(src)}], tmp_path)
+        rels.append(copied[0][1])
+
+    assert rels == ["F00/0_01_Intro.mp3", "F00/1_01_Intro.mp3"]
+    music = tmp_path / "iPod_Control" / "Music"
+    assert [(music / r).read_bytes() for r in rels] == [b"A", b"B"]
