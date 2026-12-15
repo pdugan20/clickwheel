@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 
 from clickwheel.ipod.itunesdb_writer import TrackInfo, write_itunesdb
@@ -18,11 +20,11 @@ logger = logging.getLogger(__name__)
 MAX_LOCATION_CHARS = 49
 
 
-def _ipod_file_name(folder: Path, src: Path) -> str:
-    """Pick an unused name in `folder` (an Fxx dir) that keeps the track's
-    location within MAX_LOCATION_CHARS: a counter, then as much of the end
-    of the source name as fits, with anything but ASCII letters and digits
-    turned into "_". E.g. "0_1_Bohemian_Rhapsody.mp3".
+def _ipod_file_name(folder: Path, src: Path, taken: Callable[[Path], bool]) -> str:
+    """Pick a name in `folder` (an Fxx dir) that `taken` allows and that
+    keeps the track's location within MAX_LOCATION_CHARS: a counter, then as
+    much of the end of the source name as fits, with anything but ASCII
+    letters and digits turned into "_". E.g. "0_1_Bohemian_Rhapsody.mp3".
     """
     stem = re.sub(r"[^A-Za-z0-9]+", "_", src.stem).strip("_")
     room = MAX_LOCATION_CHARS - len(f":iPod_Control:Music:{folder.name}/")
@@ -33,9 +35,27 @@ def _ipod_file_name(folder: Path, src: Path) -> str:
         keep = max(room - len(tag), 0)
         tail = stem[-keep:].lstrip("_") if keep else ""
         name = tag + tail + src.suffix
-        if not (folder / name).exists():
+        if not taken(folder / name):
             return name
         n += 1
+
+
+def _listed_paths(ipod_mount: Path) -> set[str] | None:
+    """Lowercased paths, relative to the mount, of the files the iTunesDB
+    lists (e.g. "ipod_control/music/f00/0_song.mp3"), or None if the
+    database can't be read."""
+    from clickwheel.ipod import get_ipod_tracks, read_ipod
+
+    try:
+        tracks = get_ipod_tracks(read_ipod(ipod_mount))
+    except FileNotFoundError:
+        return set()  # no database yet
+    except Exception:
+        logger.warning("Could not read the iTunesDB", exc_info=True)
+        return None
+    return {
+        (t.get("location") or "").lstrip(":").replace(":", "/").lower() for t in tracks
+    }
 
 
 def track_to_trackinfo(track: dict, ipod_filename: str) -> TrackInfo:
@@ -73,6 +93,10 @@ def copy_tracks_to_ipod(
     (track_dict, ipod_relative_path) tuples for tracks that were
     successfully copied, and ``failed`` is the list of track dicts that
     could not be copied.
+
+    A file the iTunesDB doesn't list is a leftover from a sync whose
+    database write failed, so its name is reused and the file overwritten.
+    A failed copy is deleted.
     """
     music_dir = ipod_mount / "iPod_Control" / "Music"
     music_dir.mkdir(parents=True, exist_ok=True)
@@ -83,6 +107,18 @@ def copy_tracks_to_ipod(
 
     copied: list[tuple[dict, str]] = []
     failed: list[dict] = []
+    listed = _listed_paths(ipod_mount)
+    used: set[str] = set()
+
+    def key(path: Path) -> str:
+        return path.relative_to(ipod_mount).as_posix().lower()
+
+    def taken(path: Path) -> bool:
+        # Names this sync already used are taken. If the database can't be
+        # read, so is any existing file: it can't be known to be a leftover.
+        if key(path) in used:
+            return True
+        return path.exists() if listed is None else key(path) in listed
 
     for i, track in enumerate(tracks):
         src = Path(track["path"])
@@ -93,14 +129,18 @@ def copy_tracks_to_ipod(
             continue
 
         subdir = f"F{i % 50:02d}"
-        name = _ipod_file_name(music_dir / subdir, src)
+        name = _ipod_file_name(music_dir / subdir, src, taken)
         dest = music_dir / subdir / name
+        used.add(key(dest))
 
         try:
             shutil.copy(str(src), str(dest))
             ipod_rel = f"{subdir}/{name}"
             copied.append((track, ipod_rel))
         except OSError:
+            # Don't leave a partial copy behind (e.g. the disk filled up).
+            with contextlib.suppress(OSError):
+                dest.unlink(missing_ok=True)
             failed.append(track)
 
         if progress_callback:
