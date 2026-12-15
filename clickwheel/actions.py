@@ -10,7 +10,9 @@ error surface (typer.Exit, McpError, etc.).
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import os
 import re
 import shutil
 import time
@@ -632,8 +634,6 @@ def convert_tracks(
                 / (src.stem + ".mp3")
             )
 
-        dest = _fit_filename(dest)
-
         try:
             cur_mtime = src.stat().st_mtime
         except OSError:
@@ -655,6 +655,7 @@ def convert_tracks(
                 continue
 
         try:
+            dest = _fit_filename(dest)
             transcode.transcode_to_mp3(src, dest, use_bitrate, ffmpeg)
         except transcode.TranscodeError as e:
             result.failed.append(
@@ -686,26 +687,36 @@ def convert_tracks(
     return result
 
 
-# macOS (APFS/HFS+) and most Linux filesystems cap a file name at 255 bytes.
-# Leave room for the ".part" suffix transcode_to_mp3 writes first.
-_MAX_NAME_BYTES = 240
-
-
 def _fit_filename(dest: Path) -> Path:
-    """Shorten `dest`'s file name if it's too long for the filesystem.
+    """Return `dest`, or a shorter name in the same folder if the filesystem
+    rejects `dest`'s name as too long.
 
-    Some track titles (e.g. a multi-movement suite) make names over 255
-    bytes. Keep the start of the name and add a short hash of the full name
-    so the result stays unique and deterministic across runs.
+    transcode_to_mp3 writes "<name>.part" first, so that is the name tried.
+    Some track titles (e.g. a multi-movement suite) make it longer than the
+    filesystem allows (255 bytes on Linux, 255 characters on macOS). A name
+    that is accepted is kept, so an existing conversion keeps its path. A
+    shortened name keeps the start of the name plus a hash of the full name,
+    so it stays unique and the same on every run.
     """
-    name = dest.name
-    if len(name.encode("utf-8")) <= _MAX_NAME_BYTES:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    try:
+        part.touch()
+    except OSError as e:
+        if e.errno != errno.ENAMETOOLONG:
+            raise
+    else:
+        part.unlink()
         return dest
-    suffix = dest.suffix
-    digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
-    keep = _MAX_NAME_BYTES - len(suffix.encode()) - len(digest) - 3
+    try:
+        name_max = os.pathconf(dest.parent, "PC_NAME_MAX")
+    except (AttributeError, OSError, ValueError):
+        name_max = 255
+    digest = hashlib.sha1(dest.name.encode("utf-8")).hexdigest()[:8]
+    tail = f" ~{digest}{dest.suffix}"
+    keep = name_max - len(".part") - len(tail.encode("utf-8"))
     stem = dest.stem.encode("utf-8")[:keep].decode("utf-8", "ignore").rstrip()
-    return dest.with_name(f"{stem} ~{digest}{suffix}")
+    return dest.with_name(stem + tail)
 
 
 def library_stats(db: Database) -> dict:
