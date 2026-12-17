@@ -12,6 +12,12 @@ this test screams.
 
 from __future__ import annotations
 
+import errno
+import shutil
+from pathlib import Path
+
+import pytest
+
 from clickwheel.ipod import sync as sync_module
 
 
@@ -624,3 +630,131 @@ def test_already_linked_legacy_cover_is_not_backfilled(tmp_path, monkeypatch):
         assert actions.compute_diff(cfg, db, "p").artwork_sources
     finally:
         db.close()
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "Queen - Greatest Hits - 01 - Bohemian Rhapsody.mp3",
+            "F00/0_1_Bohemian_Rhapsody.mp3",
+        ),
+        ("Beyonc\u00e9 \u2013 Halo.m4a", "F00/0_Beyonc_Halo.m4a"),
+    ],
+)
+def test_copy_tracks_keeps_ipod_locations_short(tmp_path, source, expected):
+    """The iPod won't play a track whose location is too long."""
+    src = tmp_path / "music" / source
+    src.parent.mkdir()
+    src.write_bytes(b"audio")
+
+    copied, failed = sync_module.copy_tracks_to_ipod([{"path": str(src)}], tmp_path)
+
+    assert failed == []
+    rel = copied[0][1]
+    assert rel == expected
+    assert len(":iPod_Control:Music:" + rel) <= sync_module.MAX_LOCATION_CHARS
+    assert (tmp_path / "iPod_Control" / "Music" / rel).read_bytes() == b"audio"
+
+
+def _fake_ipod_db(monkeypatch, listed: list[str]) -> None:
+    """Make read_ipod return a database that lists the "Fxx/name" files in
+    `listed` (read on every call, so a test can add to it)."""
+    monkeypatch.setattr(
+        "clickwheel.ipod.read_ipod",
+        lambda mount: {
+            "mhlt": [{"location": f":iPod_Control:Music:{rel}"} for rel in listed]
+        },
+    )
+
+
+def _song(tmp_path, name="Song.mp3", data=b"audio"):
+    src = tmp_path / "music" / name
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(data)
+    return {"path": str(src)}
+
+
+def test_copy_tracks_never_overwrites_a_same_named_file(tmp_path, monkeypatch):
+    """Same-named files from two syncs both land in F00 and must both survive."""
+    listed: list[str] = []
+    _fake_ipod_db(monkeypatch, listed)
+    rels = []
+    for album in ("A", "B"):
+        src = tmp_path / album / "01 Intro.mp3"
+        src.parent.mkdir()
+        src.write_bytes(album.encode())
+        copied, _ = sync_module.copy_tracks_to_ipod([{"path": str(src)}], tmp_path)
+        rels.append(copied[0][1])
+        listed.append(copied[0][1])  # this sync's database write succeeded
+
+    assert rels == ["F00/0_01_Intro.mp3", "F00/1_01_Intro.mp3"]
+    music = tmp_path / "iPod_Control" / "Music"
+    assert [(music / r).read_bytes() for r in rels] == [b"A", b"B"]
+
+
+def test_copy_tracks_keeps_same_named_files_from_one_sync(tmp_path):
+    """Tracks 0 and 50 of one sync both go to F00, before the database lists
+    either of them."""
+    tracks = [
+        _song(tmp_path / str(i), "01 Intro.mp3", str(i).encode()) for i in range(51)
+    ]
+    copied, _ = sync_module.copy_tracks_to_ipod(tracks, tmp_path)
+
+    assert [copied[0][1], copied[50][1]] == ["F00/0_01_Intro.mp3", "F00/1_01_Intro.mp3"]
+    music = tmp_path / "iPod_Control" / "Music"
+    assert (music / copied[0][1]).read_bytes() == b"0"
+    assert (music / copied[50][1]).read_bytes() == b"50"
+
+
+def test_copy_tracks_reuses_a_file_left_by_a_failed_database_write(tmp_path):
+    """The copy succeeded but the database write failed, so no database lists
+    the file. Syncing again must reuse it, not leave it behind."""
+    track = _song(tmp_path)
+    for _ in range(2):
+        copied, failed = sync_module.copy_tracks_to_ipod([track], tmp_path)
+
+    assert failed == [] and copied[0][1] == "F00/0_Song.mp3"
+    f00 = tmp_path / "iPod_Control" / "Music" / "F00"
+    assert [p.name for p in f00.iterdir()] == ["0_Song.mp3"]
+
+
+def test_copy_tracks_leaves_no_partial_copies(tmp_path, monkeypatch):
+    """Two copies that fail partway (disk full), then one that succeeds,
+    leave exactly one complete file."""
+    track = _song(tmp_path)
+    real_copy = shutil.copy
+    failures = 2
+
+    def flaky_copy(src, dest):
+        nonlocal failures
+        if failures:
+            failures -= 1
+            Path(dest).write_bytes(b"au")
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copy(src, dest)
+
+    monkeypatch.setattr(sync_module.shutil, "copy", flaky_copy)
+    runs = [sync_module.copy_tracks_to_ipod([track], tmp_path) for _ in range(3)]
+
+    assert [len(failed) for _, failed in runs] == [1, 1, 0]
+    f00 = tmp_path / "iPod_Control" / "Music" / "F00"
+    assert [p.name for p in f00.iterdir()] == ["0_Song.mp3"]
+    assert (f00 / "0_Song.mp3").read_bytes() == b"audio"
+
+
+def test_copy_tracks_overwrites_nothing_if_database_unreadable(tmp_path, monkeypatch):
+    """Without a readable database no file can be known to be a leftover."""
+
+    def unreadable(mount):
+        raise OSError("simulated read failure")
+
+    monkeypatch.setattr("clickwheel.ipod.read_ipod", unreadable)
+    f00 = tmp_path / "iPod_Control" / "Music" / "F00"
+    f00.mkdir(parents=True)
+    (f00 / "0_Song.mp3").write_bytes(b"another track")
+
+    copied, _ = sync_module.copy_tracks_to_ipod([_song(tmp_path)], tmp_path)
+
+    assert copied[0][1] == "F00/1_Song.mp3"
+    assert (f00 / "0_Song.mp3").read_bytes() == b"another track"
