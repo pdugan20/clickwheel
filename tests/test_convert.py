@@ -155,8 +155,8 @@ def test_transcode_to_mp3_real_ffmpeg(tmp_path):
         assert probe.stdout.strip() != ""  # art stream preserved
 
 
-def _make_flac_source(tmp_db, music_dir):
-    flac = music_dir / "Olivia Rodrigo" / "GUTS" / "01 bad idea right.flac"
+def _make_flac_source(tmp_db, music_dir, name="01 bad idea right.flac"):
+    flac = music_dir / "Olivia Rodrigo" / "GUTS" / name
     flac.parent.mkdir(parents=True, exist_ok=True)
     flac.write_bytes(b"fakeflac")
     tmp_db.upsert_track(
@@ -416,3 +416,108 @@ def test_convert_command_registered():
     result = CliRunner().invoke(app, ["convert", "--help"])
     assert result.exit_code == 0
     assert "Convert FLAC" in result.output
+
+
+def test_fit_filename(tmp_path):
+    from clickwheel.actions import _fit_filename
+
+    album = tmp_path / "Artist" / "Album"
+    fits = album / ("x" * 240 + ".mp3")  # 249 bytes with ".part": accepted
+    assert _fit_filename(fits) == fits
+    assert list(album.iterdir()) == []  # trying the name leaves nothing behind
+
+    # Too long everywhere: over 255 characters (macOS) and bytes (Linux).
+    long_a = album / ("\u2012" * 260 + " a.mp3")
+    long_b = album / ("\u2012" * 260 + " b.mp3")
+    fit_a = _fit_filename(long_a)
+    assert fit_a.parent == album and fit_a.suffix == ".mp3"
+    assert len((fit_a.name + ".part").encode("utf-8")) <= 255
+    assert fit_a.name.startswith("\u2012") and "\ufffd" not in fit_a.name
+    assert _fit_filename(long_a) == fit_a  # same name on every run
+    assert _fit_filename(long_b) != fit_a  # different names stay apart
+
+
+def test_reconvert_keeps_long_name_that_fits(tmp_db, tmp_path, monkeypatch):
+    """main converts a FLAC whose MP3 name is 244 bytes (249 with ".part").
+    Reconverting it must overwrite that MP3, not add a shortened second copy
+    that gets indexed as a duplicate track."""
+    from clickwheel import actions
+    from clickwheel.config import Config
+    from clickwheel.library import scan_file
+
+    music = tmp_path / "music"
+    music.mkdir()
+    flac = _make_flac_source(tmp_db, music, name="x" * 240 + ".flac")
+    _patch_transcode(monkeypatch)
+    cfg = Config(music_dir=music, project_dir=tmp_path)
+
+    # What a conversion on main leaves: the MP3, its track row and cache row.
+    old = (cfg.transcode_dir / flac.relative_to(music)).with_suffix(".mp3")
+    old.parent.mkdir(parents=True)
+    old.write_bytes(MP3_BYTES)
+    tmp_db.upsert_track(scan_file(old))
+    tmp_db.record_transcode(str(flac), flac.stat().st_mtime, str(old), 320)
+
+    result = actions.convert_tracks(
+        cfg,
+        tmp_db,
+        scopes=[{"artist": "Olivia Rodrigo", "album": "GUTS"}],
+        bitrate=320,
+        force=True,
+    )
+    assert result.converted == [str(old)]
+    assert list(cfg.transcode_dir.rglob("*.mp3")) == [old]
+    playable_mp3s = [p for p in tmp_db.get_all_tracked_paths() if p.endswith(".mp3")]
+    assert playable_mp3s == [str(old)]
+
+
+def test_convert_tracks_shortens_long_names(tmp_db, tmp_path, monkeypatch):
+    """A name that fits on the source disk can be too long for the output
+    once ".part" is added while transcoding."""
+    from clickwheel import actions, transcode
+    from clickwheel.config import Config
+
+    music = tmp_path / "music"
+    music.mkdir()
+    flac = _make_flac_source(tmp_db, music, name="x" * 250 + ".flac")
+    monkeypatch.setattr(transcode, "find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+
+    def fake(src, dest, bitrate, ffmpeg):
+        # Like transcode_to_mp3: write "<name>.part", then rename it.
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(dest.name + ".part")
+        part.write_bytes(MP3_BYTES)
+        part.replace(dest)
+
+    monkeypatch.setattr(transcode, "transcode_to_mp3", fake)
+    cfg = Config(music_dir=music, project_dir=tmp_path)
+    scopes = [{"artist": "Olivia Rodrigo", "album": "GUTS"}]
+
+    result = actions.convert_tracks(cfg, tmp_db, scopes=scopes, bitrate=320)
+    assert result.failed == []
+    out = Path(result.converted[0])
+    assert out.exists() and len((out.name + ".part").encode("utf-8")) <= 255
+    again = actions.convert_tracks(cfg, tmp_db, scopes=scopes, bitrate=320)
+    assert again.skipped == [str(flac)]
+
+
+def test_convert_tracks_records_os_errors(tmp_db, tmp_path, monkeypatch):
+    from clickwheel import actions, transcode
+    from clickwheel.config import Config
+
+    music = tmp_path / "music"
+    music.mkdir()
+    _make_flac_source(tmp_db, music)
+    monkeypatch.setattr(transcode, "find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+
+    def disk_full(src, dest, bitrate, ffmpeg):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(transcode, "transcode_to_mp3", disk_full)
+    cfg = Config(music_dir=music, project_dir=tmp_path)
+
+    result = actions.convert_tracks(
+        cfg, tmp_db, scopes=[{"artist": "Olivia Rodrigo", "album": "GUTS"}], bitrate=320
+    )
+    assert len(result.failed) == 1
+    assert "No space left" in result.failed[0]["reason"]
