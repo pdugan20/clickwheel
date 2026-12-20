@@ -1938,17 +1938,23 @@ def apple_push_cmd(
         f"{preview.low_confidence}  unmatched={preview.unmatched}"
     )
     info(f"  pushing {will_push}/{preview.total} tracks")
+    if not will_push:
+        error("No tracks matched the selected confidence threshold.")
+        if preview.low_confidence:
+            dim("Review the low-confidence matches before using --include-low.")
+        db.close()
+        raise typer.Exit(1)
     if not yes and not typer.confirm("Proceed?", default=True):
         db.close()
         raise typer.Exit(0)
 
     try:
-        with spinner("Creating Apple Music playlist..."):
+        with spinner("Creating Apple Music playlist"):
             result = actions.sync_playlist_to_apple_music(
                 cfg,
                 db,
                 name,
-                refresh=False,  # we already ran the match above
+                preview=preview,
                 min_confidence=min_confidence,
                 include_low_confidence=include_low,
             )

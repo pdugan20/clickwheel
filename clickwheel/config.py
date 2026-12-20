@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -103,16 +104,16 @@ class Config:
 
 def load_config() -> Config:
     """Load config with priority: env vars > .env > ~/.clickwheel/config.yaml."""
-    # Load config file defaults first (lowest priority)
-    _load_config_file()
-
-    # Then load .env (overrides config file, but not real env vars)
+    # Work from a fresh snapshot on every call. In particular, a long-lived
+    # MCP process must see edited files without inheriting its last read.
+    settings = dict(os.environ)
     data_dir = _find_data_dir()
     env_file = data_dir / ENV_FILE
     if env_file.exists():
-        _load_dotenv(env_file)
+        _load_dotenv(env_file, settings)
+    _load_config_file(settings)
 
-    music_dir = os.environ.get("MUSIC_DIR", "")
+    music_dir = settings.get("MUSIC_DIR", "")
     if not music_dir:
         raise SystemExit(
             "[ERROR] Music folder not configured. "
@@ -122,56 +123,53 @@ def load_config() -> Config:
     return Config(
         music_dir=Path(music_dir),
         project_dir=data_dir,
-        library_mount_url=os.environ.get("CLICKWHEEL_LIBRARY_MOUNT_URL", ""),
-        library_auto_remount=os.environ.get(
+        library_mount_url=settings.get("CLICKWHEEL_LIBRARY_MOUNT_URL", ""),
+        library_auto_remount=settings.get(
             "CLICKWHEEL_LIBRARY_AUTO_REMOUNT", "true"
         ).lower()
         not in ("false", "0", "no"),
-        ipod_mount=Path(os.environ.get("IPOD_MOUNT", DEFAULT_IPOD_MOUNT)),
+        ipod_mount=Path(settings.get("IPOD_MOUNT", DEFAULT_IPOD_MOUNT)),
         ipod_capacity_gb=int(
-            os.environ.get("IPOD_CAPACITY_GB", DEFAULT_IPOD_CAPACITY_GB)
+            settings.get("IPOD_CAPACITY_GB", DEFAULT_IPOD_CAPACITY_GB)
         ),
-        lastfm_api_key=os.environ.get("LASTFM_API_KEY", ""),
-        lastfm_api_secret=os.environ.get("LASTFM_API_SECRET", ""),
-        lastfm_username=os.environ.get("LASTFM_USERNAME", ""),
-        lastfm_session_key=os.environ.get("LASTFM_SESSION_KEY", ""),
-        auto_scan=os.environ.get("AUTO_SCAN", "true").lower()
-        not in ("false", "0", "no"),
+        lastfm_api_key=settings.get("LASTFM_API_KEY", ""),
+        lastfm_api_secret=settings.get("LASTFM_API_SECRET", ""),
+        lastfm_username=settings.get("LASTFM_USERNAME", ""),
+        lastfm_session_key=settings.get("LASTFM_SESSION_KEY", ""),
+        auto_scan=settings.get("AUTO_SCAN", "true").lower() not in ("false", "0", "no"),
         auto_scan_staleness_minutes=int(
-            os.environ.get(
+            settings.get(
                 "AUTO_SCAN_STALENESS_MINUTES",
                 DEFAULT_AUTO_SCAN_STALENESS_MINUTES,
             )
         ),
-        plex_enabled=os.environ.get("CLICKWHEEL_PLEX_ENABLED", "").lower()
+        plex_enabled=settings.get("CLICKWHEEL_PLEX_ENABLED", "").lower()
         in ("1", "true", "yes"),
-        plex_url=os.environ.get("CLICKWHEEL_PLEX_URL", ""),
-        plex_token=os.environ.get("CLICKWHEEL_PLEX_TOKEN", ""),
-        plex_library_name=os.environ.get("CLICKWHEEL_PLEX_LIBRARY_NAME", "Music"),
-        plex_playlist_dir=os.environ.get("CLICKWHEEL_PLEX_PLAYLIST_DIR", ""),
-        plex_path_remap_local=os.environ.get("CLICKWHEEL_PLEX_PATH_REMAP_LOCAL", ""),
-        plex_path_remap_plex=os.environ.get("CLICKWHEEL_PLEX_PATH_REMAP_PLEX", ""),
-        apple_music_enabled=os.environ.get("CLICKWHEEL_APPLE_MUSIC_ENABLED", "").lower()
+        plex_url=settings.get("CLICKWHEEL_PLEX_URL", ""),
+        plex_token=settings.get("CLICKWHEEL_PLEX_TOKEN", ""),
+        plex_library_name=settings.get("CLICKWHEEL_PLEX_LIBRARY_NAME", "Music"),
+        plex_playlist_dir=settings.get("CLICKWHEEL_PLEX_PLAYLIST_DIR", ""),
+        plex_path_remap_local=settings.get("CLICKWHEEL_PLEX_PATH_REMAP_LOCAL", ""),
+        plex_path_remap_plex=settings.get("CLICKWHEEL_PLEX_PATH_REMAP_PLEX", ""),
+        apple_music_enabled=settings.get("CLICKWHEEL_APPLE_MUSIC_ENABLED", "").lower()
         in ("1", "true", "yes"),
-        apple_music_storefront=os.environ.get(
-            "CLICKWHEEL_APPLE_MUSIC_STOREFRONT", "us"
-        ),
-        apple_music_key_id=os.environ.get("APPLE_MUSIC_KEY_ID", ""),
-        apple_music_team_id=os.environ.get("APPLE_MUSIC_TEAM_ID", ""),
-        apple_music_key_file=os.environ.get("APPLE_MUSIC_KEY_FILE", ""),
-        apple_music_developer_token=os.environ.get("APPLE_MUSIC_DEVELOPER_TOKEN", ""),
-        apple_music_user_token=os.environ.get("APPLE_MUSIC_USER_TOKEN", ""),
+        apple_music_storefront=settings.get("CLICKWHEEL_APPLE_MUSIC_STOREFRONT", "us"),
+        apple_music_key_id=settings.get("APPLE_MUSIC_KEY_ID", ""),
+        apple_music_team_id=settings.get("APPLE_MUSIC_TEAM_ID", ""),
+        apple_music_key_file=settings.get("APPLE_MUSIC_KEY_FILE", ""),
+        apple_music_developer_token=settings.get("APPLE_MUSIC_DEVELOPER_TOKEN", ""),
+        apple_music_user_token=settings.get("APPLE_MUSIC_USER_TOKEN", ""),
         transcode_dir=(
             Path(_transcode_dir)
-            if (_transcode_dir := os.environ.get("CLICKWHEEL_TRANSCODE_DIR"))
+            if (_transcode_dir := settings.get("CLICKWHEEL_TRANSCODE_DIR"))
             else None  # type: ignore[arg-type]  # resolved in __post_init__
         ),
-        transcode_bitrate=int(os.environ.get("CLICKWHEEL_TRANSCODE_BITRATE", 320)),
+        transcode_bitrate=int(settings.get("CLICKWHEEL_TRANSCODE_BITRATE", 320)),
     )
 
 
-def _load_config_file() -> None:
-    """Load ~/.clickwheel/config.yaml as environment defaults."""
+def _load_config_file(settings: dict[str, str]) -> None:
+    """Fill settings that neither the environment nor .env provided."""
     if not CONFIG_FILE.exists():
         return
 
@@ -181,8 +179,8 @@ def _load_config_file() -> None:
         return
 
     for yaml_key, env_key in _YAML_TO_ENV.items():
-        if yaml_key in data and env_key not in os.environ:
-            os.environ[env_key] = str(data[yaml_key])
+        if yaml_key in data:
+            settings.setdefault(env_key, str(data[yaml_key]))
 
 
 def _parse_yaml(path: Path) -> dict:
@@ -209,8 +207,10 @@ def _find_data_dir() -> Path:
     return CONFIG_DIR
 
 
-def _load_dotenv(path: Path) -> None:
-    """Minimal .env loader — no external dependency needed."""
+def _load_dotenv(path: Path, settings: MutableMapping[str, str] | None = None) -> None:
+    """Fill unset keys in the supplied mapping or the calling environment."""
+    if settings is None:
+        settings = os.environ
     with open(path) as f:
         for line in f:
             line = line.strip()
@@ -219,5 +219,4 @@ def _load_dotenv(path: Path) -> None:
             key, _, value = line.partition("=")
             key = key.strip()
             value = value.strip().strip("'\"")
-            if key not in os.environ:
-                os.environ[key] = value
+            settings.setdefault(key, value)

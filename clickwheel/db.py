@@ -165,6 +165,22 @@ CREATE INDEX IF NOT EXISTS idx_tracks_format ON tracks(format);
 CREATE INDEX IF NOT EXISTS idx_playlist_position
     ON playlist_tracks(playlist_id, position);
 CREATE INDEX IF NOT EXISTS idx_am_song_map_kind ON apple_music_song_map(kind);
+CREATE INDEX IF NOT EXISTS idx_am_reverse
+    ON apple_music_song_map(song_id, storefront, confidence DESC, matched_at DESC);
+
+-- Match results belong to this recording, not just to its filename.
+CREATE TRIGGER IF NOT EXISTS clear_changed_song
+AFTER UPDATE OF artist, title, album, disc_number, track_number ON tracks
+WHEN OLD.artist IS NOT NEW.artist OR OLD.title IS NOT NEW.title
+  OR OLD.album IS NOT NEW.album OR OLD.disc_number IS NOT NEW.disc_number
+  OR OLD.track_number IS NOT NEW.track_number
+BEGIN
+    DELETE FROM apple_music_song_map WHERE track_path = OLD.path;
+END;
+CREATE TRIGGER IF NOT EXISTS clear_removed_song AFTER DELETE ON tracks
+BEGIN
+    DELETE FROM apple_music_song_map WHERE track_path = OLD.path;
+END;
 """
 
 
@@ -1115,19 +1131,19 @@ class Database:
         — duplicates across albums, re-tagged files), the highest-
         confidence row wins, breaking ties by most-recent match.
         """
+        sql = """
+            SELECT m.track_path FROM apple_music_song_map m
+            JOIN tracks t ON t.path = m.track_path
+            WHERE m.song_id = ? AND t.missing_since IS NULL
+        """
+        params = [song_id]
         if storefront:
-            row = self.conn.execute(
-                "SELECT track_path FROM apple_music_song_map "
-                "WHERE song_id = ? AND storefront = ? "
-                "ORDER BY confidence DESC, matched_at DESC LIMIT 1",
-                (song_id, storefront),
-            ).fetchone()
-        else:
-            row = self.conn.execute(
-                "SELECT track_path FROM apple_music_song_map WHERE song_id = ? "
-                "ORDER BY confidence DESC, matched_at DESC LIMIT 1",
-                (song_id,),
-            ).fetchone()
+            sql += " AND m.storefront = ?"
+            params.append(storefront)
+        row = self.conn.execute(
+            sql + " ORDER BY m.confidence DESC, m.matched_at DESC LIMIT 1",
+            params,
+        ).fetchone()
         return row["track_path"] if row else None
 
     def find_track_by_artist_title(

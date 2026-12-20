@@ -2574,7 +2574,12 @@ def sync_playlist_to_plex(
     except LookupError as exc:
         raise PlexSectionNotFoundError(str(exc)) from exc
 
-    m3u_local = _plex_playlist_dir(cfg) / f"{_slugify_for_filename(playlist_name)}.m3u"
+    # Keep distinct playlist names distinct even on case-insensitive shares.
+    # Bound the decomposed UTF-8 name too, since macOS may normalize it.
+    slug = unicodedata.normalize("NFD", _slugify_for_filename(playlist_name))
+    prefix = slug.encode("utf-8")[:180].decode("utf-8", errors="ignore")
+    digest = hashlib.sha256(playlist_name.encode("utf-8")).hexdigest()[:20]
+    m3u_local = _plex_playlist_dir(cfg) / f"{prefix}-{digest}.m3u"
     try:
         m3u_local = _plex.build_m3u(
             tracks,
@@ -2773,7 +2778,8 @@ def pull_playlist_from_plex(
             )
         ):
             if db.conn.execute(
-                "SELECT 1 FROM tracks WHERE path = ?", (candidate,)
+                "SELECT 1 FROM tracks WHERE path = ? AND missing_since IS NULL",
+                (candidate,),
             ).fetchone():
                 found = candidate
                 break
@@ -3470,6 +3476,8 @@ def match_playlist_to_apple_music(
             except _am.AppleMusicHTTPError as exc:
                 raise AppleMusicUnreachableError(str(exc)) from exc
 
+            if hit is None and refresh:
+                db.clear_apple_music_song(t["path"])
             if hit is not None:
                 row.song_id = hit.song_id
                 row.kind = hit.kind
@@ -3520,6 +3528,7 @@ def sync_playlist_to_apple_music(
     refresh: bool = False,
     min_confidence: float = 0.85,
     include_low_confidence: bool = False,
+    preview: AppleMusicMatchResult | None = None,
 ) -> AppleMusicPushResult:
     """Create a playlist in the user's Apple Music account from a
     clickwheel playlist.
@@ -3544,7 +3553,12 @@ def sync_playlist_to_apple_music(
             "No APPLE_MUSIC_USER_TOKEN. Run `clickwheel apple auth` first."
         )
 
-    match = match_playlist_to_apple_music(
+    if preview is not None and (
+        preview.playlist_name != name
+        or preview.storefront != cfg.apple_music_storefront
+    ):
+        raise ClickwheelError("The preview is for a different playlist or storefront.")
+    match = preview or match_playlist_to_apple_music(
         cfg, db, name, refresh=refresh, min_confidence=min_confidence
     )
 
