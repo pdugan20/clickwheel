@@ -312,3 +312,60 @@ def test_remote_duplicates_do_not_inflate_saved_count(library, remote):
     result = remote(lambda: None)
     assert result.matched == 2
     assert paths(db, "Imported") == ["first", "second"]
+
+
+def test_deep_page_cost_is_independent_of_offset(library):
+    _, db = library
+    names = [str(i) for i in range(4096)]
+    db.conn.executemany("INSERT INTO tracks(path) VALUES (?)", [(s,) for s in names])
+    db.save_playlist("Large", names)
+
+    def read(offset):
+        steps = 0
+
+        def tick():
+            nonlocal steps
+            steps += 100
+            return 0
+
+        db.conn.set_progress_handler(tick, 100)
+        try:
+            page = actions.list_playlist_tracks(db, "Large", offset=offset, limit=32)
+            assert [t["path"] for t in page] == names[offset : offset + 32]
+        finally:
+            db.conn.set_progress_handler(None, 0)
+        return steps
+
+    assert read(4000) < 2 * read(0)
+
+
+def test_legacy_gaps_and_removals_preserve_paging_order(library):
+    cfg, db = library
+    db.save_playlist("Legacy", ["third", "second", "first"], "description")
+    db.conn.execute("UPDATE playlist_tracks SET position = 10 + position * 3")
+    db.conn.execute("PRAGMA user_version=0")
+    db.commit()
+    before = db.list_playlists()
+    with closing(Database(cfg.db_path)) as upgraded:
+        assert upgraded.list_playlists() == before
+        assert (
+            actions.list_playlist_tracks(upgraded, "Legacy", offset=1, limit=1)[0][
+                "path"
+            ]
+            == "second"
+        )
+        assert [
+            r[0]
+            for r in upgraded.conn.execute(
+                "SELECT position FROM playlist_tracks WHERE playlist_id = "
+                "(SELECT id FROM playlists WHERE name='Legacy') ORDER BY position"
+            )
+        ] == [0, 1, 2]
+        upgraded.mark_missing({"third"})
+        actions.heal_playlist(upgraded, "Legacy")
+        assert (
+            actions.list_playlist_tracks(upgraded, "Legacy", offset=1, limit=1)[0][
+                "path"
+            ]
+            == "first"
+        )

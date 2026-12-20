@@ -216,6 +216,25 @@ class Database:
         if "description" not in pl_columns:
             self.conn.execute("ALTER TABLE playlists ADD COLUMN description TEXT")
 
+        # Older releases left gaps when tracks were removed. Normalize once
+        # so position is a zero-based page cursor, without editing timestamps.
+        if self.conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+            with self.playlist_edit():
+                for row in self.conn.execute("SELECT id FROM playlists").fetchall():
+                    self._compact_positions(row["id"])
+                self.conn.execute("PRAGMA user_version = 1")
+
+    def _compact_positions(self, playlist_id: int) -> None:
+        rows = self.conn.execute(
+            "SELECT rowid, position FROM playlist_tracks WHERE playlist_id = ? "
+            "ORDER BY position, rowid",
+            (playlist_id,),
+        ).fetchall()
+        self.conn.executemany(
+            "UPDATE playlist_tracks SET position = ? WHERE rowid = ?",
+            ((n, row["rowid"]) for n, row in enumerate(rows) if row["position"] != n),
+        )
+
     def upsert_track(self, track: dict) -> None:
         """Insert or update a track record."""
         track = {"missing_since": None, **track}
@@ -655,8 +674,12 @@ class Database:
             finally:
                 self._editing_playlist = False
 
-    def _finish_edit(self, playlist_id: int | None = None) -> None:
+    def _finish_edit(
+        self, playlist_id: int | None = None, *, removed: bool = False
+    ) -> None:
         if playlist_id is not None:
+            if removed:
+                self._compact_positions(playlist_id)
             self.conn.execute(
                 "UPDATE playlists SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                 (playlist_id,),
@@ -717,18 +740,16 @@ class Database:
     def get_playlist(
         self, name: str, *, limit: int = -1, offset: int = 0
     ) -> list[dict]:
-        """Page by ordered index before loading tracks, allowing position gaps."""
+        """Seek to the first requested position without scanning earlier pages."""
         rows = self.conn.execute(
             """
-            SELECT t.* FROM (
-                SELECT track_id, position FROM playlist_tracks
-                WHERE playlist_id = (SELECT id FROM playlists WHERE name = ?)
-                ORDER BY position LIMIT ? OFFSET ?
-            ) page
-            JOIN tracks t ON t.id = page.track_id
-            ORDER BY page.position
+            SELECT t.* FROM playlist_tracks pt
+            JOIN tracks t ON t.id = pt.track_id
+            WHERE pt.playlist_id = (SELECT id FROM playlists WHERE name = ?)
+              AND pt.position >= ?
+            ORDER BY pt.position LIMIT ?
             """,
-            (name, limit, offset),
+            (name, offset, limit),
         )
         return [_playlist_track(r) for r in rows]
 
@@ -767,7 +788,7 @@ class Database:
             (pid,),
         )
         removed = self.conn.total_changes - before
-        self._finish_edit(pid if removed else None)
+        self._finish_edit(pid if removed else None, removed=True)
         return removed
 
     def list_playlists(self) -> list[dict]:
@@ -885,7 +906,7 @@ class Database:
             """,
             (pid, artist),
         ).rowcount
-        self._finish_edit(pid if removed else None)
+        self._finish_edit(pid if removed else None, removed=True)
         return removed
 
     def add_tracks_to_playlist(self, playlist_name: str, track_paths: list[str]) -> int:
@@ -970,7 +991,7 @@ class Database:
                 (pid, path),
             )
         removed = self.conn.total_changes - before
-        self._finish_edit(pid if removed else None)
+        self._finish_edit(pid if removed else None, removed=True)
         return removed
 
     def get_playlist_size(self, name: str) -> int:
