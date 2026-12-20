@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
 
 SCHEMA = """
@@ -166,6 +167,7 @@ class Database:
 
     def upsert_track(self, track: dict) -> None:
         """Insert or update a track record."""
+        track = {"missing_since": None, **track}
         columns = list(track.keys())
         placeholders = ", ".join(f":{c}" for c in columns)
         updates = ", ".join(f"{c} = :{c}" for c in columns if c != "path")
@@ -252,7 +254,7 @@ class Database:
             FROM tracks
             WHERE missing_since IS NULL
         """).fetchone()
-        return dict(row)
+        return {key: value or 0 for key, value in dict(row).items()}
 
     def get_format_breakdown(self) -> list[dict]:
         """Return track counts grouped by format. Playable tracks only."""
@@ -288,6 +290,17 @@ class Database:
         """).fetchall()
         return [dict(r) for r in rows]
 
+    def tracks_under(self, target: Path) -> dict[Path, dict]:
+        """Indexed source tracks below a directory, excluding converted siblings."""
+        prefix = str(target).rstrip("/") + "/"
+        rows = self.conn.execute(
+            "SELECT path, artist, album_artist, album, title, year, mtime, file_size "
+            "FROM tracks WHERE missing_since IS NULL AND instr(path, ?) = 1 "
+            "ORDER BY path",
+            (prefix,),
+        )
+        return {Path(row["path"]): dict(row) for row in rows}
+
     def find_corrupt_albumartists(self, path_prefix: str) -> list[dict]:
         """Return tracks whose `album_artist` wrongly equals the album title.
 
@@ -317,6 +330,12 @@ class Database:
               AND artist IS NOT NULL
               AND album_artist = album
               AND album_artist != artist
+              AND NOT EXISTS (
+                  SELECT 1 FROM tracks AS peer
+                  WHERE peer.album = tracks.album AND peer.artist = tracks.album_artist
+                    AND peer.album_artist = tracks.album_artist
+                    AND peer.missing_since IS NULL
+              )
               AND missing_since IS NULL
               AND path LIKE ? ESCAPE '\\'
             ORDER BY path
@@ -324,6 +343,13 @@ class Database:
             (pattern,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def path_batches(self, paths: list[str]) -> Iterator[list[str]]:
+        """Deduplicate before batching to preserve SQL IN semantics."""
+        limit = min(1000, self.conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+        unique = list(dict.fromkeys(paths))
+        for i in range(0, len(unique), limit):
+            yield unique[i : i + limit]
 
     def album_metadata_complete(self, paths: list[str]) -> bool:
         """True if every indexed track in `paths` already has art AND a
@@ -334,24 +360,17 @@ class Database:
         means the album hasn't been scanned yet, so we can't claim
         completeness.
         """
-        if not paths:
-            return True
-        placeholders = ",".join("?" * len(paths))
-        row = self.conn.execute(
-            f"""
-            SELECT
-                COUNT(*) AS indexed,
-                SUM(CASE WHEN has_art = 1 AND year IS NOT NULL AND year != 0
-                         THEN 1 ELSE 0 END) AS complete
-            FROM tracks
-            WHERE path IN ({placeholders})
-              AND missing_since IS NULL
-            """,
-            paths,
-        ).fetchone()
-        if row is None or row["indexed"] != len(paths):
-            return False
-        return row["complete"] == len(paths)
+        for batch in self.path_batches(paths):
+            placeholders = ",".join("?" * len(batch))
+            count = self.conn.execute(
+                f"SELECT COUNT(*) FROM tracks WHERE path IN ({placeholders}) "
+                "AND missing_since IS NULL AND has_art = 1 "
+                "AND year IS NOT NULL AND year != 0",
+                batch,
+            ).fetchone()[0]
+            if count != len(batch):
+                return False
+        return True
 
     def get_mb_match(self, artist: str, album: str) -> dict | None:
         """Return the cached MusicBrainz match for (artist, album), or
@@ -440,24 +459,16 @@ class Database:
         `genre`. Used by the genre pass to skip albums that need no
         Last.fm call.
         """
-        if not paths:
-            return True
-        placeholders = ",".join("?" * len(paths))
-        row = self.conn.execute(
-            f"""
-            SELECT
-                COUNT(*) AS indexed,
-                SUM(CASE WHEN genre IS NOT NULL AND TRIM(genre) != ''
-                         THEN 1 ELSE 0 END) AS with_genre
-            FROM tracks
-            WHERE path IN ({placeholders})
-              AND missing_since IS NULL
-            """,
-            paths,
-        ).fetchone()
-        if row is None or row["indexed"] != len(paths):
-            return False
-        return row["with_genre"] == len(paths)
+        for batch in self.path_batches(paths):
+            placeholders = ",".join("?" * len(batch))
+            count = self.conn.execute(
+                f"SELECT COUNT(*) FROM tracks WHERE path IN ({placeholders}) "
+                "AND missing_since IS NULL AND genre IS NOT NULL AND TRIM(genre) != ''",
+                batch,
+            ).fetchone()[0]
+            if count != len(batch):
+                return False
+        return True
 
     def get_genre_match(self, artist: str, album: str) -> dict | None:
         """Cached Last.fm genre for (artist, album), or None. Mirrors

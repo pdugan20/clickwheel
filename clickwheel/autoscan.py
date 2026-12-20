@@ -148,6 +148,8 @@ def maybe_auto_scan(cfg: Config, db: Database) -> ScanResult | None:
             warn("Library share not available.")
             return None
 
+    if result.errors:
+        warn(f"Library scan encountered {result.errors} read error(s).")
     if result.added or result.updated or result.missing:
         parts = []
         if result.added:
@@ -157,7 +159,7 @@ def maybe_auto_scan(cfg: Config, db: Database) -> ScanResult | None:
         if result.missing:
             parts.append(f"{result.missing} missing")
         confirm(f"Library scan: {', '.join(parts)} ({result.total:,} tracks)")
-    else:
+    elif not result.errors:
         dim(f"Library up to date ({result.total:,} tracks)")
 
     return result

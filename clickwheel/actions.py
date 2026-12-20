@@ -403,6 +403,7 @@ class ArtworkResult:
     art_embedded: int = 0  # track count
     years_set: int = 0  # track count
     unmatched: list[str] = field(default_factory=list)
+    lookup_failed: list[str] = field(default_factory=list)
     art_fetch_failed: list[str] = field(default_factory=list)
     write_failed: list[str] = field(default_factory=list)  # file paths
     albums_skipped_complete: int = 0  # already had art + year, no MB call
@@ -433,6 +434,7 @@ class GenreResult:
     albums_skipped_complete: int = 0  # every track already had a genre
     cache_hits: int = 0
     cache_misses: int = 0
+    lookup_failed: list[str] = field(default_factory=list)
     skipped_no_credentials: bool = False
 
 
@@ -449,114 +451,80 @@ def scan_library(
     on_found: Callable[[int], None] | None = None,
     on_progress: Callable[[ScanProgress], None] | None = None,
 ) -> ScanResult:
-    """Walk the music library and update the index.
+    """Refresh tracks in place so a full scan preserves playlist references."""
+    from clickwheel.autoscan import _max_child_mtime
 
-    full=True clears the DB and re-scans every file. full=False (default) is
-    incremental: skip files whose mtime+size match the DB, mark vanished files
-    as missing.
-
-    Raises LibraryNotFoundError if cfg.music_dir doesn't exist.
-    """
     if not cfg.music_dir.is_dir():
         raise LibraryNotFoundError(f"Music folder not found: {cfg.music_dir}")
 
-    if full:
-        db.clear_tracks()
-
-    # Phase 1: discover audio files on disk
+    # A folder created after enumeration must trigger the next probe.
+    baseline = _max_child_mtime(cfg.music_dir)
+    db_paths = db.get_all_tracked_paths()
+    result = ScanResult()
     disk_files: list[Path] = []
-    for entry in cfg.music_dir.rglob("*"):
-        if entry.suffix.lower() in AUDIO_EXTENSIONS:
-            disk_files.append(entry)
-            if on_found is not None:
-                on_found(len(disk_files))
-    disk_files.sort()
 
-    result = ScanResult(total=len(disk_files))
-    db_paths = db.get_all_tracked_paths() if not full else set()
+    def discovery_error(_error: OSError) -> None:
+        result.errors += 1
 
-    # Phase 2: per-file scan, comparing against DB unless full
-    for i, path in enumerate(disk_files, 1):
-        try:
-            stat = path.stat()
-        except OSError:
-            result.errors += 1
-            _emit_scan_progress(on_progress, i, result)
-            continue
+    for folder, _, files in os.walk(cfg.music_dir, onerror=discovery_error):
+        for name in files:
+            if Path(name).suffix.lower() in AUDIO_EXTENSIONS:
+                disk_files.append(Path(folder) / name)
+                if on_found:
+                    on_found(len(disk_files))
+    complete = not result.errors
+    result.total = len(disk_files)
 
-        if not full:
-            db_mtime, db_size = db.get_track_mtime(str(path))
-            if (
-                db_mtime is not None
-                and db_size is not None
-                and stat.st_mtime == db_mtime
-                and stat.st_size == db_size
-            ):
-                result.unchanged += 1
-                if str(path) not in db_paths:
-                    db.clear_missing(str(path))
+    # Roll back a cancelled full scan. Incremental scans can still checkpoint
+    # batches, but never sweep deletions until discovery has succeeded.
+    with db.conn:
+        for i, path in enumerate(sorted(disk_files), 1):
+            try:
+                stat = path.stat()
+            except OSError:
+                result.errors += 1
                 _emit_scan_progress(on_progress, i, result)
                 continue
-
-            track = scan_file(path)
-            if track:
+            key = str(path)
+            if not full and db.get_track_mtime(key) == (stat.st_mtime, stat.st_size):
+                result.unchanged += 1
+                if key not in db_paths:
+                    db.clear_missing(key)
+            elif track := scan_file(path):
                 db.upsert_track(track)
-                if str(path) in db_paths:
-                    result.updated += 1
-                else:
+                if full or key not in db_paths:
                     result.added += 1
+                else:
+                    result.updated += 1
             else:
                 result.errors += 1
-        else:
-            track = scan_file(path)
-            if track:
-                db.upsert_track(track)
-                result.added += 1
-            else:
-                result.errors += 1
+            if not full and i % 500 == 0:
+                db.commit()
+            _emit_scan_progress(on_progress, i, result)
 
-        if (result.added + result.updated) % 500 == 0:
-            db.commit()
-        _emit_scan_progress(on_progress, i, result)
+        # Converted tracks live outside music_dir. Only their owner can
+        # establish their location. Never infer their absence from this walk.
+        if full:
+            for row in db.list_transcodes():
+                out = Path(row["output_path"])
+                if out.exists() and (track := scan_file(out)):
+                    db.upsert_track(track)
 
-    db.commit()
+    if not complete:
+        # A partial walk cannot establish absence. Force a fresh attempt.
+        db.set_scan_meta("last_scan_completed", "0")
+        return result
 
-    # A full scan clears the whole index, including converted MP3s that live
-    # outside music_dir (clickwheel convert writes them to cfg.transcode_dir).
-    # The music_dir walk above won't rediscover them, so re-index any still-
-    # present transcode outputs from the cache — otherwise `scan --full` would
-    # silently drop converted albums from select/sync.
-    if full:
-        for row in db.list_transcodes():
-            out = Path(row["output_path"])
-            if out.exists():
-                scanned = scan_file(out)
-                if scanned:
-                    db.upsert_track(scanned)
-        db.commit()
-
-    # Phase 3: detect deleted files (incremental only)
-    if not full:
-        disk_paths = {str(p) for p in disk_files}
-        # Only sweep tracks that live under music_dir. Tracks indexed from
-        # outside it (e.g. `clickwheel convert` MP3s in cfg.transcode_dir) are
-        # owned by their producer, not scan, and must not be flagged missing.
-        missing_paths = {
-            p for p in (db_paths - disk_paths) if Path(p).is_relative_to(cfg.music_dir)
-        }
-        if missing_paths:
-            result.missing = db.mark_missing(missing_paths)
-
+    missing = {
+        p
+        for p in db_paths.difference(map(str, disk_files))
+        if Path(p).is_relative_to(cfg.music_dir)
+    }
+    if missing:
+        result.missing = db.mark_missing(missing)
     db.set_scan_meta("last_scan_completed", str(time.time()))
-
-    # Write the cheap-probe baseline so future autoscan checks can skip
-    # full walks when nothing's changed at the top level.
-    from clickwheel.autoscan import _max_child_mtime
-
-    current_max = _max_child_mtime(cfg.music_dir)
-    if current_max is not None:
-        db.set_scan_meta("last_probe_max_child_mtime", str(current_max))
-
+    if baseline is not None:
+        db.set_scan_meta("last_probe_max_child_mtime", str(baseline))
     return result
 
 
@@ -601,6 +569,8 @@ def convert_tracks(
     indexes every produced MP3 into the tracks table so it flows through the
     normal sync pipeline. Raises FfmpegNotFoundError if ffmpeg is absent.
     """
+    from tempfile import TemporaryDirectory
+
     from clickwheel import transcode
 
     ffmpeg = transcode.find_ffmpeg()
@@ -613,6 +583,8 @@ def convert_tracks(
     sources = resolve_flac_sources(db, scopes=scopes, all_flac=all_flac)
     result = ConvertResult(output_dir=str(cfg.transcode_dir))
     total = len(sources)
+    library_root = cfg.music_dir.resolve()
+    output_root = cfg.transcode_dir.resolve()
 
     for i, track in enumerate(sources, 1):
         src = Path(track["path"])
@@ -635,53 +607,85 @@ def convert_tracks(
             )
 
         try:
-            cur_mtime = src.stat().st_mtime
-        except OSError:
-            result.failed.append({"path": str(src), "reason": "source missing on disk"})
-            if progress_callback:
-                progress_callback(i, total)
-            continue
-
-        if not force:
-            cached = db.get_transcode(str(src))
             if (
-                cached
-                and cached["source_mtime"] == cur_mtime
-                and Path(cached["output_path"]).exists()
+                output_root.is_relative_to(library_root)
+                or library_root.is_relative_to(output_root)
+                or not dest.parent.resolve().is_relative_to(output_root)
+            ):
+                raise OSError(
+                    "Choose a separate transcode directory outside the music library."
+                )
+            src_stat = src.stat()
+            dest = _fit_filename(dest)
+            cached = db.get_transcode(str(src))
+            previous = dest.stat() if dest.exists() else None
+            if dest.is_symlink() or (
+                previous and (not cached or cached["output_path"] != str(dest))
+            ):
+                raise OSError(f"Refusing to overwrite an unrelated file at {dest}")
+            if (
+                not force
+                and previous
+                and cached
+                and cached["source_mtime"] == src_stat.st_mtime
+                and cached["bitrate"] == use_bitrate
+                and db.get_track_mtime(str(dest))
+                == (previous.st_mtime, previous.st_size)
             ):
                 result.skipped.append(str(src))
-                if progress_callback:
-                    progress_callback(i, total)
                 continue
 
-        try:
-            dest = _fit_filename(dest)
-            transcode.transcode_to_mp3(src, dest, use_bitrate, ffmpeg)
+            # Each encoder has its own staging directory on the output volume.
+            # Check the MP3 before replacing even a known prior conversion.
+            with TemporaryDirectory(dir=dest.parent) as staging:
+                encoded = Path(staging) / dest.name
+                transcode.transcode_to_mp3(src, encoded, use_bitrate, ffmpeg)
+                scanned = scan_file(encoded)
+                if not scanned:
+                    raise OSError("Could not read the converted MP3")
+                scanned["path"] = str(dest)
+                current = src.stat()
+                if (
+                    not os.path.samestat(current, src_stat)
+                    or current.st_mtime_ns != src_stat.st_mtime_ns
+                    or current.st_size != src_stat.st_size
+                ):
+                    raise OSError("Source changed during conversion")
+                with db.conn:
+                    # Take the SQLite writer lock only during publication.
+                    # A competing converter may have finished during ffmpeg.
+                    db.upsert_track(scanned)
+                    if previous is None:
+                        # A competing creator wins, even outside Clickwheel.
+                        with dest.open("xb"):
+                            pass
+                    else:
+                        latest = dest.stat()
+                        if (
+                            not os.path.samestat(latest, previous)
+                            or latest.st_mtime_ns != previous.st_mtime_ns
+                            or latest.st_size != previous.st_size
+                        ):
+                            raise OSError("Output changed during conversion")
+                    try:
+                        os.replace(encoded, dest)
+                    except OSError:
+                        if previous is None:
+                            dest.unlink(missing_ok=True)
+                        raise
+                    db.record_transcode(
+                        str(src), src_stat.st_mtime, str(dest), use_bitrate
+                    )
+                result.converted.append(str(dest))
         except transcode.TranscodeError as e:
             result.failed.append(
                 {"path": str(src), "reason": e.detail or "ffmpeg error"}
             )
-            if progress_callback:
-                progress_callback(i, total)
-            continue
         except OSError as e:
-            # One unwritable output (disk full, bad name) shouldn't abort
-            # the whole batch.
             result.failed.append({"path": str(src), "reason": str(e)})
+        finally:
             if progress_callback:
                 progress_callback(i, total)
-            continue
-
-        scanned = scan_file(dest)
-        if scanned:
-            db.upsert_track(scanned)
-        # record_transcode commits internally, flushing the upsert above and
-        # this cache row together — so an interrupted run never leaves a
-        # transcode-cache hit whose track row was rolled back.
-        db.record_transcode(str(src), cur_mtime, str(dest), use_bitrate)
-        result.converted.append(str(dest))
-        if progress_callback:
-            progress_callback(i, total)
 
     db.commit()
     return result
@@ -701,7 +705,9 @@ def _fit_filename(dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     try:
-        part.touch()
+        part.touch(exist_ok=False)
+    except FileExistsError:
+        return dest
     except OSError as e:
         if e.errno != errno.ENAMETOOLONG:
             raise
@@ -840,6 +846,7 @@ def repair_albumartist(
             and artist
             and albumartist == album
             and albumartist != artist
+            and primary_artist(artist).casefold() != albumartist.casefold()
         ):
             continue
 
@@ -849,11 +856,49 @@ def repair_albumartist(
         except Exception:
             result.failed.append(str(path))
             continue
+        _refresh_tags(db, path)
         result.repaired += 1
         if on_track:
             on_track(path)
 
     return result
+
+
+def _refresh_tags(db: Database, path: Path) -> None:
+    """Keep the same track ID and refresh stat data after a tag write."""
+    if metadata := scan_file(path):
+        db.upsert_track({**metadata, "path": str(path)})
+        db.commit()
+
+
+def _album_groups(
+    db: Database, target: Path
+) -> dict[tuple[Path, str, str], dict[Path, dict]]:
+    """Separate albums sharing a directory, even for loose singles."""
+    from clickwheel.library import find_audio_files
+
+    groups: dict[tuple[Path, str, str], dict[Path, dict]] = {}
+    # Prefer the index on scanned libraries. A standalone cleanup with no scan
+    # can still discover files. Never apply a neighbor's tags to unidentified audio.
+    indexed = db.tracks_under(target) if db.get_scan_meta("last_scan_completed") else {}
+    for path in indexed or find_audio_files(target):
+        meta = indexed.get(path)
+        if meta:
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            if (stat.st_mtime, stat.st_size) != (meta["mtime"], meta["file_size"]):
+                meta = None
+        if not meta:
+            meta = scan_file(path)
+        if not meta:
+            continue
+        artist = meta.get("album_artist") or meta.get("artist")
+        album = meta.get("album")
+        if artist and album:
+            groups.setdefault((path.parent, artist, album), {})[path] = meta
+    return groups
 
 
 def apply_cloud_artwork(
@@ -896,19 +941,15 @@ def apply_cloud_artwork(
     unchanged, unless `refresh=True`. Adding, replacing or removing a track, a Plex
     error, or a failed file write means the folder is looked up again.
     """
-    from collections import defaultdict
     from hashlib import sha256
     from http.client import HTTPException
 
     from mutagen import MutagenError
 
     from clickwheel import artwork
-    from clickwheel.library import find_audio_files, write_album_metadata
+    from clickwheel.library import write_album_metadata
 
-    groups: dict[Path, list[Path]] = defaultdict(list)
-    for f in find_audio_files(target):
-        groups[f.parent].append(f)
-
+    groups = _album_groups(db, target)
     result = ArtworkResult()
     network_calls = 0
     plex_ctx: dict = {}  # server + music section, connected on first use
@@ -929,7 +970,7 @@ def apply_cloud_artwork(
         return digest.hexdigest()
 
     def _plex_fallback(
-        folder: Path,
+        folder: str,
         paths: list[Path],
         path: Path,
         title: str | None,
@@ -990,19 +1031,12 @@ def apply_cloud_artwork(
                 return None, plex_year, False
         return plex_art, plex_year, True
 
-    for folder, paths in sorted(groups.items()):
-        meta = None
+    for (directory, artist, album), metadata in sorted(groups.items()):
+        paths = list(metadata)
         rep_path = paths[0]
-        for p in paths:
-            meta = scan_file(p)
-            if meta and meta.get("album"):
-                rep_path = p
-                break
-        album = (meta or {}).get("album")
-        artist = (meta or {}).get("album_artist") or (meta or {}).get("artist")
-        if not album or not artist:
-            continue
-        rep_title = (meta or {}).get("title")
+        rep_title = metadata[rep_path].get("title")
+        # One folder can hold multiple albums. Keep their Plex digests separate.
+        folder = f"{directory}\0{artist}\0{album}"
 
         result.albums_seen += 1
         if on_album:
@@ -1035,14 +1069,15 @@ def apply_cloud_artwork(
             try:
                 match = artwork.lookup_release_group(artist, album)
             except artwork.ArtworkLookupError:
-                match = None
-            if match is None:
-                db.save_mb_match(artist, album, mbid=None, year=None)
-                result.unmatched.append(f"{artist} — {album}")
+                result.lookup_failed.append(f"{artist} — {album}")
             else:
-                match_mbid = match.mbid
-                match_year = match.year
-                db.save_mb_match(artist, album, mbid=match_mbid, year=match_year)
+                if match is None:
+                    db.save_mb_match(artist, album, mbid=None, year=None)
+                    result.unmatched.append(f"{artist} — {album}")
+                else:
+                    match_mbid = match.mbid
+                    match_year = match.year
+                    db.save_mb_match(artist, album, mbid=match_mbid, year=match_year)
 
         art: bytes | None = None
         if match_mbid:
@@ -1089,7 +1124,10 @@ def apply_cloud_artwork(
             # SMB share) in MutagenError, which is not an OSError, so
             # catch both: one unwritable file must not abort the pass.
             try:
-                art_done, year_done = write_album_metadata(p, art=art, year=match_year)
+                year = None if metadata[p].get("year") else match_year
+                art_done, year_done = write_album_metadata(p, art=art, year=year)
+                if art_done or year_done:
+                    _refresh_tags(db, p)
             except (OSError, MutagenError):
                 result.write_failed.append(str(p))
                 continue
@@ -1199,30 +1237,11 @@ def apply_cloud_genres(
         result.skipped_no_credentials = True
         return result
 
-    from collections import defaultdict
-
     import pylast
 
-    from clickwheel.library import find_audio_files
-
     network = pylast.LastFMNetwork(api_key=api_key)
-
-    groups: dict[Path, list[Path]] = defaultdict(list)
-    for f in find_audio_files(target):
-        groups[f.parent].append(f)
-
     network_calls = 0
-    for _folder, paths in sorted(groups.items()):
-        meta = None
-        for p in paths:
-            meta = scan_file(p)
-            if meta and meta.get("album"):
-                break
-        album = (meta or {}).get("album")
-        artist = (meta or {}).get("album_artist") or (meta or {}).get("artist")
-        if not album or not artist:
-            continue
-
+    for (_, artist, album), paths in sorted(_album_groups(db, target).items()):
         result.albums_seen += 1
         if on_album:
             on_album(f"{artist} — {album}")
@@ -1251,7 +1270,8 @@ def apply_cloud_genres(
                 # both surface here. Programming errors (KeyError,
                 # AttributeError, etc.) deliberately bubble up so a
                 # broken integration doesn't silently no-op every album.
-                top_tags = []
+                result.lookup_failed.append(f"{artist} — {album}")
+                continue
 
             genre = None
             for item in top_tags:
@@ -1269,6 +1289,7 @@ def apply_cloud_genres(
         result.albums_matched += 1
         for p in paths:
             if _write_genre_tag(p, genre):
+                _refresh_tags(db, p)
                 result.tracks_tagged += 1
 
     return result
@@ -1495,15 +1516,15 @@ def collect_tracks_for_artist(db: Database, artist: str) -> list[str]:
 
 
 def calc_size_of_paths(db: Database, paths: list[str]) -> int:
-    if not paths:
-        return 0
-    placeholders = ",".join("?" * len(paths))
-    row = db.conn.execute(
-        f"SELECT COALESCE(SUM(file_size), 0) AS total "
-        f"FROM tracks WHERE path IN ({placeholders})",
-        paths,
-    ).fetchone()
-    return row["total"] if row else 0
+    total = 0
+    for batch in db.path_batches(paths):
+        placeholders = ",".join("?" * len(batch))
+        total += db.conn.execute(
+            "SELECT COALESCE(SUM(file_size), 0) FROM tracks "
+            f"WHERE path IN ({placeholders})",
+            batch,
+        ).fetchone()[0]
+    return total
 
 
 # ---------------------------------------------------------------------------

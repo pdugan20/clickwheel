@@ -1695,6 +1695,12 @@ def _run_fix(
                     f"  Plex lookup failed for {len(art.plex_failed)} album(s), "
                     "e.g. " + art.plex_failed[0]
                 )
+            if art.lookup_failed:
+                warn(
+                    f"MusicBrainz lookup failed for {len(art.lookup_failed)} album(s)."
+                    " Rerun fix to retry."
+                )
+                failed += 1
             if art.unmatched:
                 warn("  No MusicBrainz match: " + ", ".join(art.unmatched))
             if art.art_fetch_failed:
@@ -1739,6 +1745,12 @@ def _run_fix(
                     f"album(s) · {genres.cache_hits} cache hit(s), "
                     f"{genres.cache_misses} Last.fm lookup(s)"
                 )
+                if genres.lookup_failed:
+                    warn(
+                        f"Last.fm failed for {len(genres.lookup_failed)} album(s)."
+                        " Rerun fix to retry."
+                    )
+                    failed += 1
                 if genres.unmatched:
                     warn("  No Last.fm tags: " + ", ".join(genres.unmatched))
         except Exception as exc:

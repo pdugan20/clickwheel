@@ -56,8 +56,9 @@ def test_transcode_to_mp3_raises_on_failure(tmp_path, monkeypatch):
 
 def test_transcode_to_mp3_real_ffmpeg(tmp_path):
     """Integration: run the real ffmpeg command on art + no-art FLACs."""
-    import shutil
     import subprocess
+
+    from mutagen.id3 import ID3
 
     from clickwheel import transcode
 
@@ -133,26 +134,7 @@ def test_transcode_to_mp3_real_ffmpeg(tmp_path):
     transcode.transcode_to_mp3(art, out_art, 320, ffmpeg)
     assert out_art.exists() and out_art.stat().st_size > 0
 
-    # Cover art should be carried into the MP3 (a video/image stream present).
-    ffprobe = shutil.which("ffprobe")
-    if ffprobe:
-        probe = subprocess.run(
-            [
-                ffprobe,
-                "-v",
-                "error",
-                "-select_streams",
-                "v",
-                "-show_entries",
-                "stream=codec_name",
-                "-of",
-                "csv=p=0",
-                str(out_art),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        assert probe.stdout.strip() != ""  # art stream preserved
+    assert ID3(out_art).getall("APIC"), "conversion lost the embedded cover"
 
 
 def _make_flac_source(tmp_db, music_dir, name="01 bad idea right.flac"):
@@ -521,3 +503,80 @@ def test_convert_tracks_records_os_errors(tmp_db, tmp_path, monkeypatch):
     )
     assert len(result.failed) == 1
     assert "No space left" in result.failed[0]["reason"]
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_convert_protects_existing_music(tmp_db, mock_config, monkeypatch, overlap):
+    from clickwheel import actions
+
+    src = _make_flac_source(tmp_db, mock_config.music_dir)
+    _patch_transcode(monkeypatch)
+    if overlap:
+        mock_config.transcode_dir = mock_config.music_dir
+    dest = (
+        mock_config.transcode_dir / src.relative_to(mock_config.music_dir)
+    ).with_suffix(".mp3")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"original")
+    result = actions.convert_tracks(mock_config, tmp_db, all_flac=True, force=True)
+    assert dest.read_bytes() == b"original"
+    assert len(result.failed) == 1 and not result.converted
+
+
+def test_failed_index_can_retry(tmp_db, mock_config, monkeypatch):
+    from clickwheel import actions
+
+    src = _make_flac_source(tmp_db, mock_config.music_dir)
+    _patch_transcode(monkeypatch)
+    with monkeypatch.context() as sub:
+        sub.setattr(actions, "scan_file", lambda _: None)
+        result = actions.convert_tracks(mock_config, tmp_db, all_flac=True)
+    assert result.failed and not result.converted
+    assert tmp_db.get_transcode(str(src)) is None
+    assert actions.convert_tracks(mock_config, tmp_db, all_flac=True).converted
+
+
+@pytest.mark.parametrize("setting", ["bitrate", "dir"])
+def test_convert_cache_depends_on_settings(tmp_db, mock_config, monkeypatch, setting):
+    from clickwheel import actions
+
+    src = _make_flac_source(tmp_db, mock_config.music_dir)
+    _patch_transcode(monkeypatch)
+    actions.convert_tracks(mock_config, tmp_db, all_flac=True, bitrate=128)
+    if setting == "dir":
+        mock_config.transcode_dir = mock_config.project_dir / "new"
+    expected = 320 if setting == "bitrate" else 128
+    result = actions.convert_tracks(
+        mock_config, tmp_db, all_flac=True, bitrate=expected
+    )
+    assert len(result.converted) == 1
+    assert Path(result.converted[0]).is_relative_to(mock_config.transcode_dir)
+    assert tmp_db.get_transcode(str(src))["bitrate"] == expected
+
+
+def test_concurrent_conversions_keep_completed_file(tmp_db, mock_config, monkeypatch):
+    from clickwheel import actions, transcode
+
+    src = _make_flac_source(tmp_db, mock_config.music_dir)
+    dest = (
+        mock_config.transcode_dir / src.relative_to(mock_config.music_dir)
+    ).with_suffix(".mp3")
+    dest.parent.mkdir(parents=True)
+    existing = dest.with_name(dest.name + ".part")
+    existing.write_bytes(b"other job")
+    _patch_transcode(monkeypatch)
+    paths = []
+
+    def fake(src, out, bitrate, ffmpeg):
+        paths.append(out)
+        if len(paths) == 1:
+            assert actions.convert_tracks(
+                mock_config, tmp_db, all_flac=True, bitrate=128
+            ).converted
+        out.write_bytes(MP3_BYTES + bytes([len(paths)]))
+
+    monkeypatch.setattr(transcode, "transcode_to_mp3", fake)
+    result = actions.convert_tracks(mock_config, tmp_db, all_flac=True, bitrate=320)
+    assert len(set(paths)) == 2
+    assert existing.read_bytes() == b"other job"
+    assert result.failed and tmp_db.get_transcode(str(src))["bitrate"] == 128
