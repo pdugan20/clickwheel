@@ -1158,7 +1158,7 @@ def test_conformance_submit_scrobbles(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "clickwheel.actions.submit_pending_scrobbles",
         lambda cfg, db: types.SimpleNamespace(
-            submitted=0, failed=0, remaining_pending=0
+            submitted=0, failed=0, remaining_pending=0, unconfirmed=0
         ),
     )
 

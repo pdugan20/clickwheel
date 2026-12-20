@@ -233,22 +233,34 @@ def list_apple_music_playlists() -> Annotated[
         except AppleMusicExtraNotInstalledError as exc:
             return render(
                 f"List Apple Music playlists failed: {exc}",
-                {"error": "apple_music_extra_not_installed", "message": str(exc)},
+                {
+                    "playlists": [],
+                    "error": "apple_music_extra_not_installed",
+                    "message": str(exc),
+                },
             )
         except AppleMusicNotConfiguredError as exc:
             return render(
                 f"List Apple Music playlists failed: {exc}",
-                {"error": "apple_music_not_configured", "message": str(exc)},
+                {
+                    "playlists": [],
+                    "error": "apple_music_not_configured",
+                    "message": str(exc),
+                },
             )
         except AppleMusicKeyFileError as exc:
             return render(
                 f"List Apple Music playlists failed: {exc}",
-                {"error": "apple_music_key_file", "message": str(exc)},
+                {"playlists": [], "error": "apple_music_key_file", "message": str(exc)},
             )
         except AppleMusicUnreachableError as exc:
             return render(
                 f"List Apple Music playlists failed: {exc}",
-                {"error": "apple_music_unreachable", "message": str(exc)},
+                {
+                    "playlists": [],
+                    "error": "apple_music_unreachable",
+                    "message": str(exc),
+                },
             )
 
     entries = [

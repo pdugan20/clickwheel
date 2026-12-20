@@ -80,6 +80,7 @@ function IpodCapacityApp() {
         capacity_bytes={payload.capacity_bytes}
         used_bytes={payload.used_bytes}
         free_bytes={payload.free_bytes}
+        track_count={payload.track_count}
         top_artists={payload.top_artists}
         palette={CAPACITY_PALETTE}
         onArtistClick={onArtistClick}

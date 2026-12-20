@@ -107,6 +107,7 @@ jobs:
           enable-cache: true
           version: '0.11.17'
       - name: Run tests with coverage
+        timeout-minutes: 3
         # [mcp] extra so the MCP suite runs — without it, test_mcp_server.py is
         # skipped wholesale via importorskip.
         run: >-

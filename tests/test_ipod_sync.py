@@ -222,11 +222,8 @@ def test_write_ipod_db_path_collision_new_wins(tmp_path, monkeypatch):
     assert written[0].title == "Fresh Metadata"
 
 
-def test_write_ipod_db_continues_when_existing_unreadable(tmp_path, monkeypatch):
-    """If reading the existing iTunesDB fails (corrupt db, share unmounted
-    mid-call), still write the new tracks — degraded but doesn't crash.
-    The fail-soft is intentional: a merge failure shouldn't lose the new
-    tracks the user just copied."""
+def test_write_ipod_db_stops_when_existing_unreadable(tmp_path, monkeypatch):
+    """A failed read must never replace a library with only the new tracks."""
     captured_calls: list[list] = []
 
     def fake_read_ipod(mount):
@@ -241,8 +238,8 @@ def test_write_ipod_db_continues_when_existing_unreadable(tmp_path, monkeypatch)
 
     new_tracks = [({"path": "/x.mp3", "title": "Only", "format": "mp3"}, "F00/x.mp3")]
     ok = sync_module.write_ipod_db(tmp_path, new_tracks)
-    assert ok is True
-    assert len(captured_calls[0]) == 1
+    assert not ok
+    assert not captured_calls
 
 
 def test_write_ipod_db_no_tracks_at_all(tmp_path, monkeypatch):

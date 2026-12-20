@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import shutil
+import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from clickwheel.ipod.itunesdb_writer import TrackInfo, write_itunesdb
+
+if TYPE_CHECKING:
+    from clickwheel.actions import IpodPlaylistSpec
+    from clickwheel.ipod.itunesdb_writer.mhyp_writer import PlaylistInfo
 
 logger = logging.getLogger(__name__)
 
@@ -59,24 +66,32 @@ def copy_tracks_to_ipod(
 
     for i, track in enumerate(tracks):
         src = Path(track["path"])
-        if not src.exists():
-            failed.append(track)
-            if progress_callback:
-                progress_callback(i + 1, len(tracks))
-            continue
-
         subdir = f"F{i % 50:02d}"
         dest = music_dir / subdir / src.name
-
+        reserved = False
+        ok = False
         try:
+            # Cancellation may only clean up files created by this transfer.
+            # Never truncate an existing track, even on a name collision.
+            try:
+                dest.touch(exist_ok=False)
+            except FileExistsError:
+                with tempfile.NamedTemporaryFile(
+                    dir=dest.parent, suffix=src.suffix, delete=False
+                ) as tmp:
+                    dest = Path(tmp.name)
+            reserved = True
             shutil.copy(str(src), str(dest))
-            ipod_rel = f"{subdir}/{src.name}"
-            copied.append((track, ipod_rel))
+            copied.append((track, f"{subdir}/{dest.name}"))
+            ok = True
         except OSError:
+            if reserved:
+                with contextlib.suppress(OSError):
+                    dest.unlink()
             failed.append(track)
 
-        if progress_callback:
-            progress_callback(i + 1, len(tracks))
+        if progress_callback and progress_callback(i + 1, len(tracks), ok) is False:
+            break
 
     return copied, failed
 
@@ -108,9 +123,8 @@ def unlink_ipod_track_files(
             target.unlink()
             removed += 1
         except FileNotFoundError:
-            # Already gone — count it as removed for the caller's
-            # purposes, the user wanted it not on the iPod.
-            removed += 1
+            # Nothing was unlinked, so don't report the size as reclaimed.
+            continue
         except OSError:
             logger.warning("Could not unlink %s", target, exc_info=True)
     return removed
@@ -184,6 +198,57 @@ def _existing_track_to_trackinfo(t: dict) -> TrackInfo:
     )
 
 
+def _existing_playlist_info(raw: dict, dbids: list[int]) -> "PlaylistInfo":
+    """Restore playlist identity, settings and rules from the parsed database."""
+    from base64 import b64decode
+
+    from clickwheel.ipod.itunesdb_writer.mhyp_writer import PlaylistInfo
+    from clickwheel.ipod.itunesdb_writer.mhod_spl_writer import (
+        prefs_from_parsed,
+        rules_from_parsed,
+    )
+
+    source = raw["source"]
+
+    def blob(key: str) -> bytes | None:
+        # mhbd_parser encodes byte fields for JSON after parsing the chunks.
+        value = source.get(key)
+        return b64decode(value, validate=True) if isinstance(value, str) else value
+
+    info = PlaylistInfo(
+        name=raw["name"],
+        track_ids=dbids,
+        playlist_id=source.get("playlistID"),
+        master=bool(source.get("isMaster")),
+        sortorder=source.get("sortOrder", 0),
+        podcast_flag=source.get("podcastFlag", 0),
+        group_flag=source.get("groupFlag", 0),
+        mhsd5_type=source.get("mhsd5Type", 0),
+        raw_mhod100=blob("rawMhod100"),
+        raw_mhod102=blob("rawMhod102"),
+    )
+    if raw["is_smart"]:
+        prefs = source["smartPlaylistData"]
+        rules = source["smartPlaylistRules"]
+        if (
+            not isinstance(prefs, dict)
+            or "liveUpdate" not in prefs
+            or not isinstance(rules, dict)
+            or "error" in rules
+            or not isinstance(rules.get("rules"), list)
+            or rules.get("ruleCount") != len(rules["rules"])
+            or any(
+                not isinstance(r, dict) or "warning" in r
+                or "fieldID" not in r or "actionID" not in r
+                for r in rules["rules"]
+            )
+        ):
+            raise ValueError("Incomplete smart playlist rules")
+        info.smart_prefs = prefs_from_parsed(prefs)
+        info.smart_rules = rules_from_parsed(rules)
+    return info
+
+
 def write_ipod_db(
     ipod_mount: Path,
     copied_tracks: list[tuple[dict, str]],
@@ -235,23 +300,19 @@ def write_ipod_db(
                         the removed playlist are NOT deleted from the
                         library — only the playlist artifact goes away.
 
-    Returns True on success. If reading the existing iTunesDB fails (corrupt
-    db, share unmounted mid-call), the merge step is skipped with a logged
-    warning and only `copied_tracks` are written — degraded but doesn't
-    crash. The fail-soft is intentional: a merge failure shouldn't lose
-    the new tracks the user just copied.
+    An unreadable database or an unrepresentable playlist aborts the merge.
+    A retry can reuse the copied files and the original playlist specifications.
     """
     from clickwheel.ipod import get_ipod_playlists, get_ipod_tracks, read_ipod
     from clickwheel.ipod.itunesdb_writer.mhit_writer import generate_dbid
     from clickwheel.ipod.itunesdb_writer.mhyp_writer import PlaylistInfo
 
-    # Local import to avoid circular dep (actions imports sync).
-    from clickwheel.actions import IpodPlaylistSpec  # noqa: F401
+    from clickwheel.actions import AmbiguousTrackError, _Recordings
 
     new_track_infos: list[TrackInfo] = []
     pc_file_paths: dict[int, str] = {}
     new_locations: set[str] = set()
-    new_triple_to_dbid: dict[tuple[str, str, str], int] = {}
+    new_path_to_dbid: dict[str, int] = {}
 
     for track, ipod_rel in copied_tracks:
         ti = track_to_trackinfo(track, ipod_rel)
@@ -268,99 +329,86 @@ def write_ipod_db(
             # by it put every new track on key 0, which the artwork step
             # drops, and no artwork was ever generated.
             pc_file_paths[ti.dbid] = track["path"]
-        triple = (
-            (track.get("artist") or ""),
-            (track.get("album") or ""),
-            (track.get("title") or ""),
-        )
-        new_triple_to_dbid[triple] = ti.dbid
+            new_path_to_dbid[track["path"]] = ti.dbid
 
     track_infos: list[TrackInfo] = list(new_track_infos)
-    existing_triple_to_dbid: dict[tuple[str, str, str], int] = {}
+    retained: list[dict] = []
+    removed_ids: set[int] = set()
+    removed_locations: set[str] = set()
     existing_playlists: list[dict] = []
 
     remove_locs = remove_track_locations or set()
 
-    # Source files for the playlist tracks, so tracks already on the iPod
-    # without artwork (e.g. copied before artwork worked) get it filled
-    # in when their playlist is synced again.
-    from clickwheel.actions import _track_key
-
-    sources = artwork_sources or [t for spec in playlist_specs or [] for t in spec.tracks]
-    spec_triple_to_path = {
-        _track_key(t): t["path"] for t in sources if t.get("path") and not t.get("missing_since")
-    }
-
+    track_id_to_dbid: dict[int, int] = {}
     if not full_replace:
         try:
             ipod_db = read_ipod(ipod_mount)
             existing_tracks = get_ipod_tracks(ipod_db)
-            existing_playlists = get_ipod_playlists(ipod_db)
-            # Build trackID → dbid for preserved playlists.
-            track_id_to_dbid: dict[int, int] = {}
+            if not isinstance(ipod_db.get("mhlt"), list) and not existing_tracks:
+                logger.error("Missing track list in iTunesDB")
+                return False
+            existing_playlists = get_ipod_playlists(ipod_db, for_write=True)
             for t in existing_tracks:
                 loc = t.get("location") or ""
                 if loc in new_locations:
                     continue  # new copy wins for matching paths
                 if loc in remove_locs:
-                    continue  # caller asked us to drop this track
+                    removed_locations.add(loc)
+                    if t.get("trackID") is not None:
+                        removed_ids.add(t["trackID"])
+                    continue
                 ti = _existing_track_to_trackinfo(t)
+                if not ti.dbid:
+                    ti.dbid = generate_dbid()
                 track_infos.append(ti)
-                triple = (
-                    (ti.artist or ""),
-                    (ti.album or ""),
-                    (ti.title or ""),
-                )
-                existing_triple_to_dbid[triple] = ti.dbid
-                if (not ti.mhii_link and not t.get("artworkBySongID")
-                        and ti.dbid and triple in spec_triple_to_path):
-                    pc_file_paths[ti.dbid] = spec_triple_to_path[triple]
+                retained.append({**t, "dbid": ti.dbid})
                 tid = t.get("trackID")
-                if tid is not None and ti.dbid:
+                if tid is not None:
                     track_id_to_dbid[tid] = ti.dbid
         except Exception:
-            if artwork_sources:
-                logger.exception("Cannot read the existing library for artwork backfill")
-                return False
-            logger.exception(
-                "Could not read existing iTunesDB for merge; writing only "
-                "newly-copied tracks (existing tracks would be orphaned)"
-            )
-            track_id_to_dbid = {}
-    else:
-        track_id_to_dbid = {}
+            logger.exception("Cannot safely read the existing iTunesDB for merge")
+            return False
 
-    if artwork_sources and not pc_file_paths:
+    # Only an explicit removal of the final indexed track can empty a library.
+    if removed_locations != remove_locs or (not track_infos and not removed_locations):
+        logger.warning("The device library no longer matches the requested changes")
         return False
 
-    if not track_infos:
-        logger.warning("No tracks to write to iTunesDB")
-        return False
+    existing = _Recordings(retained)
 
-    # Build PlaylistInfo list: new specs + preserved existing.
-    triple_to_dbid = {**existing_triple_to_dbid, **new_triple_to_dbid}
-    # new_* wins on conflict because the new copy supersedes the old.
+    def resolve(track: dict) -> int | None:
+        path = track.get("path")
+        if path and path in new_path_to_dbid:
+            return new_path_to_dbid[path]
+        found = existing.match(track)
+        if not found:
+            return None
+        dbid = found["dbid"]
+        if (path and not track.get("missing_since") and not found.get("mhiiLink")
+                and not found.get("artworkBySongID")):
+            pc_file_paths[dbid] = path
+        return dbid
 
     new_playlist_infos: list[PlaylistInfo] = []
-    if playlist_specs:
-        for spec in playlist_specs:
+    try:
+        for track in artwork_sources or []:
+            resolve(track)
+        if artwork_sources and not pc_file_paths:
+            return False
+        for spec in playlist_specs or []:
             ids: list[int] = []
-            for ct in spec.tracks:
-                triple = (
-                    (ct.get("artist") or ""),
-                    (ct.get("album") or ""),
-                    (ct.get("title") or ""),
-                )
-                dbid = triple_to_dbid.get(triple)
-                if dbid:
-                    ids.append(dbid)
-            new_playlist_infos.append(
-                PlaylistInfo(name=spec.name, track_ids=ids)
-            )
+            for record in spec.tracks:
+                dbid = resolve(record)
+                if not dbid:
+                    logger.error("Could not resolve a track in playlist %r", spec.name)
+                    return False
+                ids.append(dbid)
+            new_playlist_infos.append(PlaylistInfo(name=spec.name, track_ids=ids))
+    except AmbiguousTrackError:
+        logger.exception("Cannot map recordings to unique iPod tracks")
+        return False
 
-    # Preserve existing iPod playlists not being replaced. Smart
-    # playlists pass through too — they aren't user-managed via
-    # clickwheel today, but we don't want to lose them on rewrite.
+    # Preserve existing playlists and abort when we cannot round-trip one.
     new_names = (
         overwrite_playlist_names
         if overwrite_playlist_names is not None
@@ -368,30 +416,39 @@ def write_ipod_db(
     )
     drop_names = remove_playlist_names or set()
     preserved_playlist_infos: list[PlaylistInfo] = []
+    categories: list[PlaylistInfo] = []
     for raw in existing_playlists:
         name = raw.get("name") or ""
-        if name in new_names:
-            continue  # explicitly being replaced
-        if name in drop_names:
-            continue  # explicitly being removed
-        if raw.get("is_smart"):
-            if artwork_sources:
-                logger.error("Cannot preserve smart playlists during artwork-only sync")
+        source = raw["source"]
+        master = bool(source.get("isMaster"))
+        if not master and name in drop_names:
+            continue
+        if not master and name in new_names:
+            if raw["is_smart"]:
+                logger.error("Cannot overwrite smart playlist %r", name)
                 return False
-            # Smart playlists need their preferences/rules preserved to
-            # remain functional. Punt on that for now — drop them rather
-            # than write a broken stub. (Pre-existing user-created smart
-            # playlists are rare on the kinds of devices clickwheel
-            # targets; this is a known limitation worth revisiting.)
             continue
         dbids = []
+        if raw.get("track_count") != len(raw.get("item_track_ids", [])):
+            logger.error("Incomplete playlist %r", name)
+            return False
         for tid in raw.get("item_track_ids", []):
+            if tid in removed_ids:
+                continue
             dbid = track_id_to_dbid.get(tid)
-            if dbid:
-                dbids.append(dbid)
-        preserved_playlist_infos.append(
-            PlaylistInfo(name=name, track_ids=dbids)
-        )
+            if not dbid:
+                logger.error("Could not preserve a track in playlist %r", name)
+                return False
+            dbids.append(dbid)
+        try:
+            info = _existing_playlist_info(raw, dbids)
+        except (TypeError, ValueError, KeyError):
+            logger.exception("Cannot safely preserve playlist %r", name)
+            return False
+        if raw["dataset5"]:
+            categories.append(info)
+        else:
+            preserved_playlist_infos.append(info)
 
     all_playlists = new_playlist_infos + preserved_playlist_infos
 
@@ -401,6 +458,7 @@ def write_ipod_db(
             tracks=track_infos,
             pc_file_paths=pc_file_paths if pc_file_paths else None,
             playlists=all_playlists if all_playlists else None,
+            smart_playlists=categories or None,
             require_artwork=bool(artwork_sources),
         )
     except Exception:

@@ -92,14 +92,19 @@ def test_sync_raises_missing_tracks_when_playlist_has_dead_refs(tmp_path):
     db.close()
 
 
-def test_sync_skips_missing_check_when_dead_track_is_already_on_ipod(tmp_path):
+def test_sync_skips_missing_check_when_dead_track_is_already_on_ipod(
+    tmp_path, monkeypatch
+):
     """If a dead-ref track is already on the iPod, sync doesn't need its
     source file. Only block when the dead ref is in the to_add set.
 
-    We pass an empty `to_add` Diff to simulate "everything's already on
-    the iPod"; the call will then fail downstream (no real iPod), but
-    importantly it should NOT raise MissingTracksError on the way there.
+    Check the actual playlist passed to the device writer.
     """
+    from unittest.mock import Mock
+
+    from clickwheel import actions
+    from clickwheel.ipod import sync
+
     cfg = _cfg_with_music(tmp_path)
     db = Database(cfg.db_path)
 
@@ -121,9 +126,13 @@ def test_sync_skips_missing_check_when_dead_track_is_already_on_ipod(tmp_path):
 
     diff = Diff(playlist="p", to_add=[])
 
-    # Some downstream error will fire (no iPod, no disk_usage on a fake
-    # path) — we just assert it's NOT MissingTracksError.
-    with pytest.raises(Exception) as exc_info:
-        sync_playlist(cfg, db, "p", diff=diff)
-    assert not isinstance(exc_info.value, MissingTracksError)
+    cfg.ipod_mount.mkdir()
+    monkeypatch.setattr(actions, "require_ipod", lambda cfg: {"mhlt": [sample]})
+    writer = Mock(return_value=True)
+    monkeypatch.setattr(sync, "write_ipod_db", writer)
+    result = sync_playlist(cfg, db, "p", diff=diff)
+    assert result.library_updated
+    writer.assert_called_once()
+    assert writer.call_args.args == (cfg.ipod_mount, [])
+    assert writer.call_args.kwargs["playlist_specs"][0].tracks == db.get_playlist("p")
     db.close()
