@@ -21,7 +21,6 @@ from clickwheel.actions import (
     EjectFailedError,
     FfmpegNotFoundError,
     IpodNotFoundError,
-    LastfmNotConfiguredError,
     LibraryNotFoundError,
     PlaylistAlreadyExistsError,
     PlaylistNotFoundError,
@@ -36,7 +35,7 @@ from clickwheel.actions import (
     SyncEvent,
 )
 from clickwheel.autoscan import maybe_auto_scan
-from clickwheel.config import load_config
+from clickwheel.config import Config, load_config
 from clickwheel.db import Database
 from clickwheel.output import (
     confirm,
@@ -1299,7 +1298,6 @@ def scrobble(
         authenticate_lastfm,
         complete_lastfm_auth,
         get_lastfm_profile,
-        get_pending_scrobbles,
     )
 
     cfg = load_config()
@@ -1342,6 +1340,7 @@ def scrobble(
             info(f"  {profile['url']}")
         else:
             error("Couldn't reach Last.fm. Check your API key and internet connection.")
+            raise typer.Exit(1)
         return
 
     if not cfg.lastfm_session_key:
@@ -1352,20 +1351,18 @@ def scrobble(
         raise typer.Exit(1)
 
     db = Database(cfg.db_path)
-
-    # Pull plays from iPod and cache new ones
-    with spinner("Checking iPod for recent listens..."):
-        try:
-            plays_status = actions.collect_ipod_plays(cfg, db)
-        except IpodNotFoundError as exc:
-            error(str(exc))
-            db.close()
-            raise typer.Exit(1) from exc
-
-    if plays_status["plays_found"] == 0:
-        warn("No new listens found on iPod.")
+    try:
+        _scrobble_plays(cfg, db, dry_run)
+    except actions.ClickwheelError as exc:
+        error(str(exc))
+        raise typer.Exit(1) from exc
+    finally:
         db.close()
-        return
+
+
+def _scrobble_plays(cfg: Config, db: Database, dry_run: bool) -> None:
+    with spinner("Checking iPod for recent listens"):
+        plays_status = actions.collect_ipod_plays(cfg, db)
 
     if (
         plays_status["oldest_age_days"] is not None
@@ -1376,13 +1373,16 @@ def scrobble(
             "Last.fm won't accept anything older than 14 days — sync soon."
         )
 
-    info(f"Found {plays_status['plays_found']} listens to submit")
-    info(f"  {plays_status['new_cached']} new, rest already submitted")
+    info(
+        f"Found {plays_status['plays_found']} listens on the iPod. "
+        f"Added {plays_status['new_cached']} to the cache."
+    )
 
-    pending = get_pending_scrobbles(db.conn)
+    pending = actions.read_pending_scrobbles(db)
+    if dry_run or not pending:
+        _check_unconfirmed(actions.unconfirmed_scrobbles(db), dry_run=dry_run)
     if not pending:
-        confirm("All listens already submitted.")
-        db.close()
+        info("No listens ready to send.")
         return
 
     if dry_run:
@@ -1397,38 +1397,39 @@ def scrobble(
             ts = datetime.fromtimestamp(s["timestamp"]).strftime("%m/%d %H:%M")
             t.add_row(ts, s["artist"], s["title"], s.get("album") or "")
         if len(pending) > 50:
-            t.add_row("...", f"+ {len(pending) - 50} more", "", "")
+            t.add_row("", f"+ {len(pending) - 50} more", "", "")
         print_table(t)
-        warn("Dry run — nothing was submitted.")
-        db.close()
+        warn("Dry run. No listens sent.")
         return
 
-    with spinner(f"Sending {len(pending)} listens to Last.fm..."):
-        try:
-            result = actions.submit_pending_scrobbles(cfg, db, pending=pending)
-        except LastfmNotConfiguredError as exc:
-            error(str(exc))
-            db.close()
-            raise typer.Exit(1) from exc
+    with spinner(f"Sending {len(pending)} listens to Last.fm"):
+        result = actions.submit_pending_scrobbles(cfg, db, pending=pending)
 
-    success(f"Sent {result.submitted} listens to Last.fm.")
+    if result.submitted:
+        success(f"Sent {result.submitted} listens to Last.fm.")
     if result.failed:
         warn(f"{result.failed} failed.")
-        remaining = get_pending_scrobbles(db.conn)
+        remaining = actions.read_pending_scrobbles(db)
         if remaining and typer.confirm("Retry failed scrobbles now?", default=True):
-            with spinner(f"Retrying {len(remaining)} scrobbles..."):
-                retry_result = actions.submit_pending_scrobbles(
-                    cfg, db, pending=remaining
-                )
-            if retry_result.submitted:
-                success(f"Sent {retry_result.submitted} more on retry.")
-            if retry_result.failed:
-                warn(
-                    f"{retry_result.failed} still failed. "
-                    "They'll be retried next time you scrobble."
-                )
+            with spinner(f"Retrying {len(remaining)} scrobbles"):
+                result = actions.submit_pending_scrobbles(cfg, db, pending=remaining)
+            if result.submitted:
+                success(f"Sent {result.submitted} more on retry.")
 
-    db.close()
+    _check_unconfirmed(result.unconfirmed)
+    if result.failed:
+        error(f"{result.failed} failed. Run `clickwheel scrobble` to retry.")
+        raise typer.Exit(1)
+
+
+def _check_unconfirmed(count: int, *, dry_run: bool = False) -> None:
+    if count:
+        warn(
+            f"{count} unconfirmed listens. Check your Last.fm history. "
+            "Clickwheel will hold these listens to prevent duplicates."
+        )
+        if not dry_run:
+            raise typer.Exit(1)
 
 
 def _print_scan_delta(result: actions.ScanResult, full: bool) -> None:

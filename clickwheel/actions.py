@@ -15,6 +15,7 @@ import hashlib
 import os
 import re
 import shutil
+import sqlite3
 import time
 import unicodedata
 from collections.abc import Callable
@@ -112,6 +113,10 @@ class IpodNotFoundError(ClickwheelError):
 
 class FfmpegNotFoundError(ClickwheelError):
     """ffmpeg is required for FLAC conversion but isn't installed."""
+
+
+class ScrobbleCacheError(ClickwheelError):
+    """Could not read or persist the Last.fm delivery state."""
 
 
 class LastfmNotConfiguredError(ClickwheelError):
@@ -413,6 +418,7 @@ class ScrobbleSubmitResult:
     submitted: int = 0
     failed: int = 0
     remaining_pending: int = 0
+    unconfirmed: int = 0
     oldest_age_days: float | None = None
 
 
@@ -2369,7 +2375,19 @@ def eject_ipod(cfg: Config) -> dict:
 def read_pending_scrobbles(db: Database) -> list[dict]:
     from clickwheel.scrobble import get_pending_scrobbles
 
-    return get_pending_scrobbles(db.conn)
+    try:
+        return get_pending_scrobbles(db.conn)
+    except sqlite3.Error as exc:
+        raise ScrobbleCacheError(f"Could not read the Last.fm cache. {exc}") from exc
+
+
+def unconfirmed_scrobbles(db: Database) -> int:
+    from clickwheel.scrobble import get_unconfirmed_count
+
+    try:
+        return get_unconfirmed_count(db.conn)
+    except sqlite3.Error as exc:
+        raise ScrobbleCacheError(f"Could not read the Last.fm cache. {exc}") from exc
 
 
 def collect_ipod_plays(cfg: Config, db: Database) -> dict:
@@ -2391,7 +2409,10 @@ def collect_ipod_plays(cfg: Config, db: Database) -> dict:
         oldest = min(p.timestamp for p in plays)
         oldest_age_days = (now - oldest) / 86400
 
-    new_cached = cache_scrobbles(db.conn, plays) if plays else 0
+    try:
+        new_cached = cache_scrobbles(db.conn, plays) if plays else 0
+    except sqlite3.Error as exc:
+        raise ScrobbleCacheError(f"Could not cache iPod listens. {exc}") from exc
     return {
         "plays_found": len(plays),
         "new_cached": new_cached,
@@ -2411,7 +2432,7 @@ def submit_pending_scrobbles(
 
     Raises LastfmNotConfiguredError.
     """
-    from clickwheel.scrobble import get_pending_scrobbles, submit_scrobbles
+    from clickwheel.scrobble import submit_scrobbles
 
     if not cfg.lastfm_api_key or not cfg.lastfm_api_secret:
         raise LastfmNotConfiguredError(
@@ -2425,24 +2446,29 @@ def submit_pending_scrobbles(
         )
 
     if pending is None:
-        pending = get_pending_scrobbles(db.conn)
+        pending = read_pending_scrobbles(db)
 
-    if not pending:
-        return ScrobbleSubmitResult()
+    submitted = failed = 0
+    if pending:
+        try:
+            submitted, failed = submit_scrobbles(
+                cfg.lastfm_api_key,
+                cfg.lastfm_api_secret,
+                cfg.lastfm_username,
+                pending,
+                db.conn,
+                session_key=cfg.lastfm_session_key,
+            )
+        except sqlite3.Error as exc:
+            raise ScrobbleCacheError(
+                f"Could not update the Last.fm cache. {exc}"
+            ) from exc
 
-    submitted, failed = submit_scrobbles(
-        cfg.lastfm_api_key,
-        cfg.lastfm_api_secret,
-        cfg.lastfm_username,
-        pending,
-        db.conn,
-        session_key=cfg.lastfm_session_key,
-    )
-    remaining = len(get_pending_scrobbles(db.conn))
     return ScrobbleSubmitResult(
         submitted=submitted,
         failed=failed,
-        remaining_pending=remaining,
+        remaining_pending=len(read_pending_scrobbles(db)),
+        unconfirmed=unconfirmed_scrobbles(db),
     )
 
 

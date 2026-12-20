@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS scrobble_cache (
     duration_seconds REAL,
     submitted INTEGER DEFAULT 0,
     submitted_at TIMESTAMP,
+    submission_started_at TIMESTAMP,
     UNIQUE(artist, title, timestamp)
 );
 
@@ -215,6 +216,14 @@ class Database:
         }
         if "description" not in pl_columns:
             self.conn.execute("ALTER TABLE playlists ADD COLUMN description TEXT")
+
+        if "submission_started_at" not in {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(scrobble_cache)")
+        }:
+            self.conn.execute(
+                "ALTER TABLE scrobble_cache ADD COLUMN submission_started_at TIMESTAMP"
+            )
 
         # Older releases left gaps when tracks were removed. Normalize once
         # so position is a zero-based page cursor, without editing timestamps.

@@ -115,36 +115,94 @@ def cache_scrobbles(
 ) -> int:
     """Store scrobbles in the cache, skipping duplicates. Returns count added."""
     added = 0
-    for s in scrobbles:
-        try:
-            before = db_conn.total_changes
-            db_conn.execute(
+    with db_conn:
+        for s in scrobbles:
+            added += db_conn.execute(
                 """
-                INSERT OR IGNORE INTO scrobble_cache
+                INSERT INTO scrobble_cache
                     (artist, album, title, timestamp, duration_seconds)
                 VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(artist, title, timestamp) DO NOTHING
                 """,
                 (s.artist, s.album, s.title, s.timestamp, s.duration),
-            )
-            if db_conn.total_changes > before:
-                added += 1
-        except sqlite3.Error:
-            pass
-    db_conn.commit()
+            ).rowcount
     return added
 
 
 def get_pending_scrobbles(db_conn: sqlite3.Connection) -> list[dict]:
-    """Get all unsubmitted scrobbles from the cache, oldest first."""
+    """Get all retryable scrobbles from the cache, oldest first."""
     rows = db_conn.execute(
         """
         SELECT id, artist, album, title, timestamp, duration_seconds
         FROM scrobble_cache
-        WHERE submitted = 0
+        WHERE submitted = 0 AND submission_started_at IS NULL
         ORDER BY timestamp ASC
         """
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def get_unconfirmed_count(db_conn: sqlite3.Connection) -> int:
+    """Includes active requests and sends whose outcome could not be persisted."""
+    return int(
+        db_conn.execute(
+            "SELECT COUNT(*) FROM scrobble_cache WHERE submitted = 0 "
+            "AND submission_started_at IS NOT NULL"
+        ).fetchone()[0]
+    )
+
+
+def _claim_batch(db_conn: sqlite3.Connection, pending: list[dict]) -> list[dict]:
+    # Commit before network I/O. Another submitter may have read the same
+    # snapshot, so only send rows this transaction actually changed.
+    claimed = []
+    with db_conn:
+        for play in pending:
+            updated = db_conn.execute(
+                "UPDATE scrobble_cache SET submission_started_at = CURRENT_TIMESTAMP "
+                "WHERE id = ? AND submitted = 0 AND submission_started_at IS NULL",
+                (play["id"],),
+            )
+            if updated.rowcount:
+                claimed.append(play)
+    return claimed
+
+
+def _finish_batch(
+    db_conn: sqlite3.Connection, batch: list[dict], *, sent: bool
+) -> None:
+    # Retry local bookkeeping once, never the remote request. A durable
+    # claim protects against replay if both attempts fail or we exit early.
+    update = "submitted = 1, submitted_at = CURRENT_TIMESTAMP, " if sent else ""
+    for attempt in range(2):
+        try:
+            with db_conn:
+                db_conn.executemany(
+                    f"UPDATE scrobble_cache SET {update}submission_started_at = NULL "
+                    "WHERE id = ? AND submitted = 0",
+                    [(play["id"],) for play in batch],
+                )
+            return
+        except sqlite3.Error:
+            if attempt:
+                logger.error(
+                    "Could not update the Last.fm cache. Batch held for verification."
+                )
+
+
+def _safe_to_retry(exc: Exception) -> bool:
+    import pylast
+
+    # pylast wraps transport errors from different HTTP clients. A connection
+    # failure precedes the request. A read timeout may follow an accepted POST.
+    if isinstance(exc, pylast.WSError):
+        return True
+    cause = getattr(exc, "underlying_error", exc)
+    return (
+        type(cause).__name__ in {"ConnectError", "ConnectTimeout", "PoolTimeout"}
+        or isinstance(cause, ConnectionRefusedError)
+        or type(cause) is OSError
+    )
 
 
 def submit_scrobbles(
@@ -172,7 +230,9 @@ def submit_scrobbles(
     errors = 0
 
     for i in range(0, len(scrobbles), BATCH_SIZE):
-        batch = scrobbles[i : i + BATCH_SIZE]
+        batch = _claim_batch(db_conn, scrobbles[i : i + BATCH_SIZE])
+        if not batch:
+            continue
 
         scrobble_dicts = [
             {
@@ -187,23 +247,17 @@ def submit_scrobbles(
 
         try:
             network.scrobble_many(scrobble_dicts)
-
-            ids = [s["id"] for s in batch]
-            placeholders = ",".join("?" * len(ids))
-            db_conn.execute(
-                f"UPDATE scrobble_cache SET submitted = 1, "
-                f"submitted_at = CURRENT_TIMESTAMP "
-                f"WHERE id IN ({placeholders})",
-                ids,
-            )
-            db_conn.commit()
+        except Exception as exc:
+            if _safe_to_retry(exc):
+                _finish_batch(db_conn, batch, sent=False)
+                errors += len(batch)
+            else:
+                logger.warning(
+                    "Last.fm delivery unconfirmed. Batch held for verification."
+                )
+        else:
             submitted += len(batch)
-        except pylast.WSError as exc:
-            logger.error("Last.fm API error: %s", exc)
-            errors += len(batch)
-        except Exception:
-            logger.exception("Failed to submit scrobble batch")
-            errors += len(batch)
+            _finish_batch(db_conn, batch, sent=True)
 
     return submitted, errors
 
