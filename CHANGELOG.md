@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 This project uses [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [0.20.2](https://github.com/pdugan20/clickwheel/compare/v0.20.1...v0.20.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* keep iPod file paths short and protect pending copies ([#227](https://github.com/pdugan20/clickwheel/issues/227)) ([a880257](https://github.com/pdugan20/clickwheel/commit/a880257fcb4144fc826728408923595780556762))
+* preserve library data and playlists across scans and syncs ([#229](https://github.com/pdugan20/clickwheel/issues/229)) ([39f9783](https://github.com/pdugan20/clickwheel/commit/39f9783efcc90f0b99be1c84b740004ee60626a2))
+* shorten converted file names that are too long for the filesystem ([#226](https://github.com/pdugan20/clickwheel/issues/226)) ([b95bc51](https://github.com/pdugan20/clickwheel/commit/b95bc51bf58a23b6e00989154ce0f1dfb8ed2cf0))
+* skip macos metadata files when installing ipod artwork ([#225](https://github.com/pdugan20/clickwheel/issues/225)) ([c8d79d9](https://github.com/pdugan20/clickwheel/commit/c8d79d92a300f280b84c9f51ef20540ad6afca0e))
+
 ## [0.20.1](https://github.com/pdugan20/clickwheel/compare/v0.20.0...v0.20.1) (2026-12-12)
 
 
