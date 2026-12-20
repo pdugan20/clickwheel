@@ -19,6 +19,8 @@ export type CapacityBarProps = {
   capacity_bytes: number;
   used_bytes: number;
   free_bytes: number;
+  /** Total across the device. The server returns at most 25 artist names. */
+  track_count: number;
   top_artists: CapacityArtist[];
   /** Cap segments shown by name; remainder rolls into a single "other" stripe. */
   maxSegments?: number;
@@ -65,6 +67,7 @@ export function CapacityBar({
   used_bytes,
   free_bytes,
   top_artists,
+  track_count,
   maxSegments = 8,
   palette,
   onArtistClick,
@@ -96,7 +99,7 @@ export function CapacityBar({
       : maxSegments;
   const named = top_artists.slice(0, effectiveMax);
   const namedTracks = named.reduce((s, a) => s + (a.track_count || 0), 0);
-  const allTracks = top_artists.reduce((s, a) => s + (a.track_count || 0), 0);
+  const allTracks = track_count;
   const otherTracks = Math.max(allTracks - namedTracks, 0);
   const usedFraction = used_bytes / capacity_bytes;
 

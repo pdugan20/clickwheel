@@ -38,6 +38,7 @@ type SyncProgress = {
   detail?: string;
   operation: string;
   done: boolean;
+  started_at?: number;
 };
 
 // All three tools share these fields, with sync_playlist also reporting
@@ -118,9 +119,19 @@ function fmtBytes(n: number): string {
 
 function deriveTitle(p: SyncResultPayload): string {
   if (p.conflict) return `Playlist name conflict`;
+  if (p.removed_playlist === false) return 'Playlist removal failed';
+  if (p.library_updated === false && typeof p.removed === 'number') {
+    return 'Track removal failed';
+  }
+  if (p.library_updated === false || p.failed) {
+    if (p.playlist) return 'Playlist sync incomplete';
+    return p.added ? 'Transfer incomplete' : 'Transfer failed';
+  }
   if (p.removed_playlist && p.ipod_playlist) {
     return `Removed playlist "${p.ipod_playlist}"`;
   }
+  if (p.removed === 0) return 'No tracks removed';
+  if (p.added === 0 && p.synced === undefined) return 'No tracks added';
   if (typeof p.removed === 'number') {
     if (p.artist) return `Removed ${p.artist} from the iPod`;
     return `Removed tracks from the iPod`;
@@ -145,7 +156,7 @@ function deriveBadge(p: SyncResultPayload): {
     return { tone: 'warn', text: 'Library not fully updated' };
   }
   if (p.failed && p.failed > 0) {
-    return { tone: 'warn', text: `${p.failed} failed` };
+    return { tone: 'warn', text: 'Partial transfer' };
   }
   if (p.synced === false) return { tone: 'ok', text: 'No-op' };
   return { tone: 'ok', text: 'Ready to eject' };
@@ -153,9 +164,15 @@ function deriveBadge(p: SyncResultPayload): {
 
 function deriveInlineStats(p: SyncResultPayload): string {
   // No-op sync (already in sync) — title says it; no breakdown needed.
-  if (p.synced === false && !p.conflict) return '';
+  if (
+    p.synced === false &&
+    !p.conflict &&
+    !p.failed &&
+    p.library_updated !== false
+  )
+    return '';
   // Removed-playlist artifact — no per-track stats.
-  if (p.removed_playlist) return '';
+  if (p.removed_playlist !== undefined) return '';
 
   const parts: string[] = [];
 
@@ -172,7 +189,8 @@ function deriveInlineStats(p: SyncResultPayload): string {
   }
 
   // Add / sync flavor.
-  parts.push(`${(p.added ?? 0).toLocaleString()} added`);
+  const verb = p.library_updated === false ? 'copied' : 'added';
+  parts.push(`${(p.added ?? 0).toLocaleString()} ${verb}`);
   if ((p.already_present ?? 0) > 0) {
     parts.push(`${(p.already_present ?? 0).toLocaleString()} already on iPod`);
   }
@@ -198,6 +216,10 @@ function ProgressBar({ current, total }: { current: number; total: number }) {
   // workbench (where the variable is unset and the fallback kicks in).
   return (
     <div
+      role="progressbar"
+      aria-label="Transfer progress"
+      aria-valuenow={current}
+      aria-valuemax={total}
       style={{
         height: 8,
         borderRadius: 4,
@@ -236,9 +258,13 @@ function Pending({ app }: { app: App | null }) {
   useEffect(() => {
     if (!app) return;
     let cancelled = false;
+    let issued = 0;
+    let applied = 0;
+    let startedAt: number | undefined;
 
     async function tick() {
       if (!app || cancelled) return;
+      const request = ++issued;
       try {
         const res = await app.readServerResource({ uri: PROGRESS_URI });
         const body = res?.contents?.[0];
@@ -248,12 +274,17 @@ function Pending({ app }: { app: App | null }) {
             : null;
         if (text) {
           const parsed = JSON.parse(text) as SyncProgress;
-          if (!cancelled) {
-            setProgress(parsed);
-            if (parsed.kind !== 'idle' && parsed.total > 0) {
-              setHasStarted(true);
-            }
-          }
+          // Resource reads can finish out of order. An earlier response
+          // must never replace a later one, even as a new transfer starts.
+          if (cancelled || request <= applied) return;
+          applied = request;
+          if (parsed.kind === 'idle') return;
+          if (startedAt === undefined && parsed.done) return;
+          if (startedAt !== undefined && parsed.started_at !== startedAt)
+            return;
+          startedAt = parsed.started_at;
+          setProgress(parsed);
+          if (parsed.total > 0) setHasStarted(true);
         }
       } catch {
         // Polling is best-effort.
@@ -348,6 +379,8 @@ function SyncResultApp() {
   // dominated by the conflict panel.
   const showCompletionBar =
     !payload.conflict &&
+    payload.library_updated !== false &&
+    !payload.failed &&
     ((payload.added ?? 0) > 0 || (payload.removed ?? 0) > 0);
 
   return (
