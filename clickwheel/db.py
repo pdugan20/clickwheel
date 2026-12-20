@@ -3,8 +3,39 @@
 from __future__ import annotations
 
 import sqlite3
+import unicodedata
 from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+
+# Use the same display group for artist counts, selection, and removal.
+ARTIST_NAME = """COALESCE(NULLIF(CASE WHEN album_artist = album THEN artist
+                     ELSE COALESCE(NULLIF(album_artist, ''), artist) END,
+                     ''), 'Unknown')"""
+
+
+def fold_text(value: str | None) -> str:
+    return unicodedata.normalize("NFC", (value or "").strip().casefold())
+
+
+def _playlist_track(row: sqlite3.Row) -> dict:
+    track = dict(row)
+    # SQLite CURRENT_TIMESTAMP is a UTC string, including in older indexes.
+    missing = track["missing_since"]
+    if isinstance(missing, str):
+        stamp = datetime.fromisoformat(missing)
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=UTC)
+        track["missing_since"] = stamp.timestamp()
+    return track
+
+
+class UnknownPlaylistPathsError(ValueError):
+    def __init__(self, paths: list[str]) -> None:
+        self.paths = paths
+        super().__init__("Unknown playlist tracks", paths)
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tracks (
@@ -131,6 +162,8 @@ CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);
 CREATE INDEX IF NOT EXISTS idx_tracks_album_artist ON tracks(album_artist);
 CREATE INDEX IF NOT EXISTS idx_tracks_genre ON tracks(genre);
 CREATE INDEX IF NOT EXISTS idx_tracks_format ON tracks(format);
+CREATE INDEX IF NOT EXISTS idx_playlist_position
+    ON playlist_tracks(playlist_id, position);
 CREATE INDEX IF NOT EXISTS idx_am_song_map_kind ON apple_music_song_map(kind);
 """
 
@@ -140,6 +173,8 @@ class Database:
         self.db_path = db_path
         self.conn = sqlite3.connect(str(db_path))
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_function("fold_text", 1, fold_text, deterministic=True)
+        self._editing_playlist = False
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self._init_schema()
@@ -276,12 +311,11 @@ class Database:
         album title got written into the albumartist slot) and the
         per-track `artist` is used for the display name instead.
         """
-        rows = self.conn.execute("""
+        rows = self.conn.execute(f"""
             SELECT
-                CASE WHEN album_artist = album THEN artist
-                     ELSE COALESCE(album_artist, artist) END AS name,
+                {ARTIST_NAME} AS name,
                 COUNT(*) as tracks,
-                COUNT(DISTINCT album) as albums,
+                COUNT(DISTINCT album) + MAX(album IS NULL) as albums,
                 SUM(file_size) as total_bytes
             FROM tracks
             WHERE format != 'flac' AND missing_since IS NULL
@@ -512,36 +546,36 @@ class Database:
         """Return albums for a given artist with track counts and size.
         Playable tracks only — albums with all-missing tracks disappear."""
         rows = self.conn.execute(
-            """
+            f"""
             SELECT
                 album,
                 COUNT(*) as tracks,
                 SUM(file_size) as total_bytes,
                 MIN(year) as year
             FROM tracks
-            WHERE (album_artist = ? OR artist = ?)
+            WHERE {ARTIST_NAME} = ?
               AND format != 'flac'
               AND missing_since IS NULL
             GROUP BY album
             ORDER BY year, album COLLATE NOCASE
         """,
-            (artist, artist),
+            (artist,),
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_tracks_by_album(self, artist: str, album: str) -> list[dict]:
+    def get_tracks_by_album(self, artist: str, album: str | None) -> list[dict]:
         """Return all tracks for a given artist/album. Playable tracks only.
         Used by `select` and `add_artist_to_playlist` flows; filtering here
         prevents dead refs from being added to new playlists."""
         rows = self.conn.execute(
-            """
+            f"""
             SELECT * FROM tracks
-            WHERE (album_artist = ? OR artist = ?)
-              AND album = ?
+            WHERE {ARTIST_NAME} = ?
+              AND album IS ? AND format != 'flac'
               AND missing_since IS NULL
             ORDER BY disc_number, track_number
         """,
-            (artist, artist, album),
+            (artist, album),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -590,66 +624,97 @@ class Database:
         rows = self.conn.execute(" ".join(sql), params).fetchall()
         return [dict(r) for r in rows]
 
+    @contextmanager
+    def playlist_edit(self) -> Iterator[None]:
+        """Hold one write transaction for the complete edit, including validation."""
+        if self._editing_playlist:
+            yield
+            return
+        with self.conn:
+            if not self.conn.in_transaction:
+                self.conn.execute("BEGIN IMMEDIATE")
+            self._editing_playlist = True
+            try:
+                yield
+            finally:
+                self._editing_playlist = False
+
+    def _finish_edit(self, playlist_id: int | None = None) -> None:
+        if playlist_id is not None:
+            self.conn.execute(
+                "UPDATE playlists SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (playlist_id,),
+            )
+        if not self._editing_playlist:
+            self.conn.commit()
+
     def save_playlist(
-        self, name: str, track_paths: list[str], description: str | None = None
-    ) -> None:
-        """Create or replace a playlist with the given tracks.
-
-        `description=None` leaves any existing description untouched (a
-        fresh playlist gets a NULL description); pass a string to set it.
-        """
-        if description is None:
-            self.conn.execute(
-                """
-                INSERT INTO playlists (name) VALUES (?)
-                ON CONFLICT(name) DO UPDATE SET updated_at = CURRENT_TIMESTAMP
-            """,
-                (name,),
-            )
-        else:
-            self.conn.execute(
-                """
-                INSERT INTO playlists (name, description) VALUES (?, ?)
-                ON CONFLICT(name) DO UPDATE SET
-                    updated_at = CURRENT_TIMESTAMP,
-                    description = excluded.description
-            """,
-                (name, description),
-            )
-        playlist_id = self.conn.execute(
-            "SELECT id FROM playlists WHERE name = ?", (name,)
-        ).fetchone()["id"]
-
-        self.conn.execute(
-            "DELETE FROM playlist_tracks WHERE playlist_id = ?", (playlist_id,)
-        )
-
-        for i, path in enumerate(track_paths):
-            track = self.conn.execute(
-                "SELECT id FROM tracks WHERE path = ?", (path,)
+        self,
+        name: str,
+        track_paths: list[str],
+        description: str | None = None,
+        *,
+        overwrite: bool = True,
+    ) -> bool | None:
+        """Return whether a playlist was replaced, or None on a name conflict."""
+        with self.playlist_edit():
+            existing = self.conn.execute(
+                "SELECT id FROM playlists WHERE name = ?", (name,)
             ).fetchone()
-            if track:
-                self.conn.execute(
-                    "INSERT INTO playlist_tracks "
-                    "(playlist_id, track_id, position) "
-                    "VALUES (?, ?, ?)",
-                    (playlist_id, track["id"], i),
+            if existing and not overwrite:
+                return None
+            paths = list(dict.fromkeys(track_paths))
+            tracks: dict[str, int] = {}
+            for batch in self.path_batches(paths):
+                placeholders = ",".join("?" * len(batch))
+                tracks.update(
+                    self.conn.execute(
+                        f"SELECT path, id FROM tracks WHERE path IN ({placeholders})",
+                        batch,
+                    )
                 )
-        self.conn.commit()
+            unknown = [p for p in paths if p not in tracks]
+            if unknown:
+                raise UnknownPlaylistPathsError(unknown)
+            if existing:
+                pid = existing["id"]
+                self.conn.execute(
+                    "UPDATE playlists SET updated_at = CURRENT_TIMESTAMP, "
+                    "description = COALESCE(?, description) WHERE id = ?",
+                    (description, pid),
+                )
+                self.conn.execute(
+                    "DELETE FROM playlist_tracks WHERE playlist_id = ?", (pid,)
+                )
+            else:
+                pid = self.conn.execute(
+                    "INSERT INTO playlists (name, description) VALUES (?, ?)",
+                    (name, description),
+                ).lastrowid
+            self.conn.executemany(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position) "
+                "VALUES (?, ?, ?)",
+                ((pid, tracks[path], i) for i, path in enumerate(paths)),
+            )
+            return existing is not None
 
-    def get_playlist(self, name: str) -> list[dict]:
-        """Return tracks in a playlist, ordered by position."""
+    def get_playlist(
+        self, name: str, *, limit: int = -1, offset: int = 0
+    ) -> list[dict]:
+        """Page by ordered index before loading tracks, allowing position gaps."""
         rows = self.conn.execute(
             """
-            SELECT t.* FROM tracks t
-            JOIN playlist_tracks pt ON t.id = pt.track_id
-            JOIN playlists p ON pt.playlist_id = p.id
-            WHERE p.name = ?
-            ORDER BY pt.position
-        """,
-            (name,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+            SELECT t.* FROM (
+                SELECT track_id, position FROM playlist_tracks
+                WHERE playlist_id = (SELECT id FROM playlists WHERE name = ?)
+                ORDER BY position LIMIT ? OFFSET ?
+            ) page
+            JOIN tracks t ON t.id = page.track_id
+            ORDER BY page.position
+            """,
+            (name, limit, offset),
+        )
+        return [_playlist_track(r) for r in rows]
 
     def get_missing_tracks_in_playlist(self, name: str) -> list[dict]:
         """Tracks referenced by a playlist whose underlying file is flagged
@@ -664,7 +729,7 @@ class Database:
             """,
             (name,),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [_playlist_track(r) for r in rows]
 
     def remove_missing_tracks_from_playlist(self, name: str) -> int:
         """Drop playlist references to tracks flagged missing on disk.
@@ -686,12 +751,7 @@ class Database:
             (pid,),
         )
         removed = self.conn.total_changes - before
-        if removed:
-            self.conn.execute(
-                "UPDATE playlists SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (pid,),
-            )
-        self.conn.commit()
+        self._finish_edit(pid if removed else None)
         return removed
 
     def list_playlists(self) -> list[dict]:
@@ -726,7 +786,7 @@ class Database:
             "WHERE name = ?",
             (description, name),
         )
-        self.conn.commit()
+        self._finish_edit()
         return cur.rowcount > 0
 
     def delete_playlist(self, name: str) -> bool:
@@ -755,7 +815,6 @@ class Database:
                 "INSERT INTO playlists (name) VALUES (?)",
                 (playlist_name,),
             )
-            self.conn.commit()
             playlist = self.conn.execute(
                 "SELECT id FROM playlists WHERE name = ?",
                 (playlist_name,),
@@ -769,9 +828,9 @@ class Database:
         ).fetchone()[0]
 
         tracks = self.conn.execute(
-            """
+            f"""
             SELECT id FROM tracks
-            WHERE (album_artist = ? OR artist = ?)
+            WHERE {ARTIST_NAME} = ?
               AND format != 'flac'
               AND missing_since IS NULL
               AND id NOT IN (
@@ -779,7 +838,7 @@ class Database:
                 WHERE playlist_id = ?
               )
             """,
-            (artist, artist, pid),
+            (artist, pid),
         ).fetchall()
 
         for i, t in enumerate(tracks):
@@ -790,7 +849,7 @@ class Database:
                 (pid, t["id"], max_pos + 1 + i),
             )
 
-        self.conn.commit()
+        self._finish_edit(pid if tracks else None)
         return len(tracks)
 
     def remove_artist_from_playlist(self, playlist_name: str, artist: str) -> int:
@@ -803,28 +862,15 @@ class Database:
             return 0
         pid = row["id"]
 
-        count = self.conn.execute(
-            """
-            SELECT COUNT(*) FROM playlist_tracks pt
-            JOIN tracks t ON pt.track_id = t.id
-            WHERE pt.playlist_id = ?
-            AND (t.album_artist = ? OR t.artist = ?)
-            """,
-            (pid, artist, artist),
-        ).fetchone()[0]
-
-        self.conn.execute(
-            """
+        removed = self.conn.execute(
+            f"""
             DELETE FROM playlist_tracks WHERE playlist_id = ?
-            AND track_id IN (
-                SELECT id FROM tracks
-                WHERE album_artist = ? OR artist = ?
-            )
+            AND track_id IN (SELECT id FROM tracks WHERE {ARTIST_NAME} = ?)
             """,
-            (pid, artist, artist),
-        )
-        self.conn.commit()
-        return count
+            (pid, artist),
+        ).rowcount
+        self._finish_edit(pid if removed else None)
+        return removed
 
     def add_tracks_to_playlist(self, playlist_name: str, track_paths: list[str]) -> int:
         """Append specific tracks (by path) to a playlist, preserving the
@@ -840,7 +886,6 @@ class Database:
                 "INSERT INTO playlists (name) VALUES (?)",
                 (playlist_name,),
             )
-            self.conn.commit()
             playlist = self.conn.execute(
                 "SELECT id FROM playlists WHERE name = ?",
                 (playlist_name,),
@@ -882,7 +927,7 @@ class Database:
             existing.add(tid)
             added += 1
 
-        self.conn.commit()
+        self._finish_edit(pid if added else None)
         return added
 
     def remove_tracks_from_playlist(
@@ -909,7 +954,7 @@ class Database:
                 (pid, path),
             )
         removed = self.conn.total_changes - before
-        self.conn.commit()
+        self._finish_edit(pid if removed else None)
         return removed
 
     def get_playlist_size(self, name: str) -> int:
@@ -929,28 +974,19 @@ class Database:
     def get_playlist_artists(self, name: str) -> list[dict]:
         """Return artists in a playlist with track counts and size.
 
-        Same display-name fallback as `get_artists`: a corrupt
-        `album_artist == album` tag is ignored in favor of `artist`.
-
-        The GROUP BY repeats the CASE expression rather than referring
-        to the `name` alias because the joined `playlists` table also
-        has a `name` column — SQLite resolves a bare `name` to the
-        real column, collapsing every row into one group.
+        Group by the distinct alias to avoid colliding with playlists.name.
         """
         rows = self.conn.execute(
-            """
+            f"""
             SELECT
-                CASE WHEN t.album_artist = t.album THEN t.artist
-                     ELSE COALESCE(t.album_artist, t.artist) END AS artist_name,
+                {ARTIST_NAME} AS artist_name,
                 COUNT(*) as tracks,
                 SUM(t.file_size) as total_bytes
             FROM tracks t
             JOIN playlist_tracks pt ON t.id = pt.track_id
             JOIN playlists p ON pt.playlist_id = p.id
             WHERE p.name = ?
-            GROUP BY
-                CASE WHEN t.album_artist = t.album THEN t.artist
-                     ELSE COALESCE(t.album_artist, t.artist) END
+            GROUP BY artist_name
             ORDER BY artist_name COLLATE NOCASE
             """,
             (name,),
@@ -1105,22 +1141,25 @@ class Database:
         Apple Music pull to resolve catalog hits to local files when
         the song_map cache doesn't have the mapping yet.
         """
-        norm_artist = (artist or "").strip().lower()
-        norm_title = (title or "").strip().lower()
+        norm_artist = fold_text(artist)
+        norm_title = fold_text(title)
         if not norm_artist or not norm_title:
             return None
         if album:
-            norm_album = album.strip().lower()
+            norm_album = fold_text(album)
             row = self.conn.execute(
                 "SELECT path FROM tracks "
-                "WHERE lower(artist) = ? AND lower(title) = ? "
-                "AND lower(album) = ? LIMIT 1",
+                "WHERE missing_since IS NULL AND fold_text(artist) = ? "
+                "AND fold_text(title) = ? "
+                "AND fold_text(album) = ? LIMIT 1",
                 (norm_artist, norm_title, norm_album),
             ).fetchone()
             if row:
                 return row["path"]
         row = self.conn.execute(
-            "SELECT path FROM tracks WHERE lower(artist) = ? AND lower(title) = ? "
+            "SELECT path FROM tracks WHERE missing_since IS NULL "
+            "AND fold_text(artist) = ? "
+            "AND fold_text(title) = ? "
             "LIMIT 1",
             (norm_artist, norm_title),
         ).fetchone()
@@ -1145,20 +1184,21 @@ class Database:
 
         if not title:
             return (None, 0.0)
-        norm_artist = (artist or "").strip().lower()
-        norm_title = (title or "").strip().lower()
-        norm_album = (album or "").strip().lower()
+        norm_artist = fold_text(artist)
+        norm_title = fold_text(title)
+        norm_album = fold_text(album)
         # Restrict candidate pool to rows whose lowercase artist contains
         # any 4+ char run from the target artist (or title if no artist).
         # This keeps the in-memory candidate set small for big libraries.
         key = norm_artist or norm_title
         if len(key) < 3:
             return (None, 0.0)
-        like = f"%{key[:6]}%"
+        needle = key[:6]
         rows = self.conn.execute(
             "SELECT path, artist, title, album FROM tracks "
-            "WHERE lower(artist) LIKE ? OR lower(title) LIKE ?",
-            (like, like),
+            "WHERE missing_since IS NULL AND "
+            "(instr(fold_text(artist), ?) OR instr(fold_text(title), ?))",
+            (needle, needle),
         ).fetchall()
         best_path: str | None = None
         best_score = 0.0
@@ -1169,9 +1209,9 @@ class Database:
             return SequenceMatcher(None, a, b).ratio()
 
         for r in rows:
-            t_score = _r(norm_title, (r["title"] or "").strip().lower())
-            a_score = _r(norm_artist, (r["artist"] or "").strip().lower())
-            al_score = _r(norm_album, (r["album"] or "").strip().lower())
+            t_score = _r(norm_title, fold_text(r["title"]))
+            a_score = _r(norm_artist, fold_text(r["artist"]))
+            al_score = _r(norm_album, fold_text(r["album"]))
             score = 0.55 * t_score + 0.35 * a_score + 0.10 * al_score
             if score > best_score:
                 best_score = score

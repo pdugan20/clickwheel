@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import typer
@@ -560,61 +561,55 @@ def edit(
     if add or remove or add_track or remove_track or description:
         capacity = cfg.ipod_capacity_bytes
 
-        for artist in add:
-            added = actions.add_artist_to_playlist(db, playlist_name, artist)
+        try:
+            edits = actions.edit_playlist(
+                db,
+                playlist_name,
+                add=add,
+                remove=remove,
+                add_track=add_track,
+                remove_track=remove_track,
+                description=description,
+            )
+        except actions.PathsNotFoundError as exc:
+            error(str(exc))
+            for path in exc.unknown_paths:
+                warn(f"  {path}")
+            db.close()
+            raise typer.Exit(1) from None
+        except (actions.PlaylistNotFoundError, sqlite3.Error) as exc:
+            error(f"Playlist unchanged. {exc}")
+            db.close()
+            raise typer.Exit(1) from None
+
+        for artist, added in edits.added_artists:
             if added:
                 confirm(f"+ {artist}: {added} tracks added")
             else:
                 warn(f"No tracks found for '{artist}' (or already in playlist)")
 
-        for artist in remove:
-            removed = actions.remove_artist_from_playlist(db, playlist_name, artist)
+        for artist, removed in edits.removed_artists:
             if removed:
                 info(f"- {artist}: {removed} tracks removed")
             else:
                 warn(f"'{artist}' not in playlist.")
 
         if add_track:
-            try:
-                added = actions.add_tracks_to_playlist(db, playlist_name, add_track)
-            except actions.PathsNotFoundError as exc:
-                error(str(exc))
-                for p in exc.unknown_paths:
-                    warn(f"  {p}")
-                db.close()
-                raise typer.Exit(1) from None
+            added = edits.added_tracks
             if added:
                 confirm(f"+ {added} track(s) added")
             else:
                 warn("No tracks added (already in playlist, FLAC, or missing).")
 
         if remove_track:
-            try:
-                removed = actions.remove_tracks_from_playlist(
-                    db, playlist_name, remove_track
-                )
-            except actions.PathsNotFoundError as exc:
-                error(str(exc))
-                for p in exc.unknown_paths:
-                    warn(f"  {p}")
-                db.close()
-                raise typer.Exit(1) from None
+            removed = edits.removed_tracks
             if removed:
                 info(f"- {removed} track(s) removed")
             else:
                 warn("No matching tracks were in the playlist.")
 
         if description:
-            try:
-                actions.set_playlist_description(db, playlist_name, description)
-                confirm(f'Description set for "{playlist_name}"')
-            except actions.PlaylistNotFoundError:
-                error(
-                    f"Playlist '{playlist_name}' not found. Add artists "
-                    "first, or run `clickwheel select` to create it."
-                )
-                db.close()
-                raise typer.Exit(1) from None
+            confirm(f'Description set for "{playlist_name}"')
 
         final_size = actions.get_playlist_size(db, playlist_name)
         tracks = db.get_playlist(playlist_name)
@@ -633,7 +628,7 @@ def edit(
     import questionary
 
     existing = db.get_playlist(playlist_name)
-    if not existing:
+    if not existing and not actions.playlist_exists(db, playlist_name):
         error(
             f"Playlist '{playlist_name}' not found. "
             "Run `clickwheel select` to create one, "

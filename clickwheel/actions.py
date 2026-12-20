@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from clickwheel.config import Config
-from clickwheel.db import Database
+from clickwheel.db import Database, UnknownPlaylistPathsError, fold_text
 from clickwheel.library import AUDIO_EXTENSIONS, scan_file
 
 # Strips trailing "feat./featuring/with X" annotations. Anchored to a
@@ -87,6 +87,10 @@ class LibraryStorageOfflineError(LibraryNotFoundError):
 
 class PlaylistNotFoundError(ClickwheelError):
     """Named playlist doesn't exist."""
+
+
+class PlaylistEmptyError(PlaylistNotFoundError):
+    """The playlist exists but the requested operation requires tracks."""
 
 
 class IpodNotFoundError(ClickwheelError):
@@ -767,20 +771,20 @@ def library_health(cfg: Config, db: Database) -> dict:
 def search_tracks(db: Database, query: str, limit: int = 50) -> list[dict]:
     """Substring search across artist, album, and title.
 
-    Case-insensitive. Returns at most `limit` results, newest scans first.
+    Literal, Unicode case-insensitive. Returns at most `limit` results.
     """
     if not query.strip():
         return []
-    pattern = f"%{query.strip()}%"
+    pattern = fold_text(query)
     rows = db.conn.execute(
         """
         SELECT path, artist, album, title, duration_seconds, file_size, format
         FROM tracks
         WHERE missing_since IS NULL
           AND (
-            artist LIKE ? COLLATE NOCASE
-            OR album LIKE ? COLLATE NOCASE
-            OR title LIKE ? COLLATE NOCASE
+            instr(fold_text(artist), ?)
+            OR instr(fold_text(album), ?)
+            OR instr(fold_text(title), ?)
           )
         ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track_number
         LIMIT ?
@@ -1309,7 +1313,7 @@ def list_albums_by_artist(db: Database, artist: str) -> list[dict]:
     return db.get_albums_by_artist(artist)
 
 
-def list_tracks_by_album(db: Database, artist: str, album: str) -> list[dict]:
+def list_tracks_by_album(db: Database, artist: str, album: str | None) -> list[dict]:
     return db.get_tracks_by_album(artist, album)
 
 
@@ -1320,8 +1324,15 @@ def list_playlists(db: Database) -> list[dict]:
 def get_playlist(db: Database, name: str) -> list[dict]:
     """Return tracks in a playlist. Raises PlaylistNotFoundError if missing."""
     tracks = db.get_playlist(name)
-    if not tracks:
+    if not tracks and not playlist_exists(db, name):
         raise PlaylistNotFoundError(f"Playlist '{name}' not found.")
+    return tracks
+
+
+def _nonempty_playlist(db: Database, name: str) -> list[dict]:
+    tracks = get_playlist(db, name)
+    if not tracks:
+        raise PlaylistEmptyError(f"Playlist '{name}' is empty. Add tracks first.")
     return tracks
 
 
@@ -1350,7 +1361,30 @@ def playlist_exists(db: Database, name: str) -> bool:
 def save_playlist(
     db: Database, name: str, track_paths: list[str], description: str | None = None
 ) -> None:
-    db.save_playlist(name, track_paths, description)
+    update_playlist(db, name, track_paths, description)
+
+
+def _store_playlist(
+    db: Database,
+    name: str,
+    track_paths: list[str],
+    description: str | None,
+    *,
+    overwrite: bool,
+) -> tuple[int, bool]:
+    paths = list(dict.fromkeys(track_paths))
+    try:
+        replaced = db.save_playlist(name, paths, description, overwrite=overwrite)
+    except UnknownPlaylistPathsError as exc:
+        raise PathsNotFoundError(
+            f"Playlist unchanged. Unknown paths: {', '.join(exc.paths)}", exc.paths
+        ) from exc
+    if replaced is None:
+        raise PlaylistAlreadyExistsError(
+            f"Playlist '{name}' already exists. "
+            "Use update_playlist to replace its contents."
+        )
+    return len(paths), replaced
 
 
 def create_playlist(
@@ -1359,19 +1393,9 @@ def create_playlist(
     track_paths: list[str],
     description: str | None = None,
 ) -> int:
-    """Create a new playlist. Raises PlaylistAlreadyExistsError if `name`
-    is taken — callers should use `update_playlist` to overwrite.
-
-    Returns the number of tracks actually persisted (paths not in the index
-    are silently skipped by the DB layer).
-    """
-    if playlist_exists(db, name):
-        raise PlaylistAlreadyExistsError(
-            f"Playlist '{name}' already exists. "
-            "Use update_playlist to replace its contents."
-        )
-    db.save_playlist(name, track_paths, description)
-    return len(db.get_playlist(name))
+    """Create a new playlist without replacing an existing one."""
+    count, _ = _store_playlist(db, name, track_paths, description, overwrite=False)
+    return count
 
 
 def update_playlist(
@@ -1380,16 +1404,42 @@ def update_playlist(
     track_paths: list[str],
     description: str | None = None,
 ) -> tuple[int, bool]:
-    """Replace a playlist's contents (or create it if it doesn't exist).
+    """Replace or create a playlist, preserving its description when omitted."""
+    return _store_playlist(db, name, track_paths, description, overwrite=True)
 
-    `description=None` leaves any existing description untouched.
 
-    Returns (track_count, replaced) — `replaced` is True if a playlist by
-    this name already existed.
-    """
-    replaced = playlist_exists(db, name)
-    db.save_playlist(name, track_paths, description)
-    return len(db.get_playlist(name)), replaced
+@dataclass
+class PlaylistEditResult:
+    added_artists: list[tuple[str, int]]
+    removed_artists: list[tuple[str, int]]
+    added_tracks: int
+    removed_tracks: int
+
+
+def edit_playlist(
+    db: Database,
+    name: str,
+    *,
+    add: list[str],
+    remove: list[str],
+    add_track: list[str],
+    remove_track: list[str],
+    description: str,
+) -> PlaylistEditResult:
+    """Validate the entire request, then commit all changes together."""
+    with db.playlist_edit():
+        _assert_paths_indexed(db, [*add_track, *remove_track])
+        added = [(artist, db.add_artist_to_playlist(name, artist)) for artist in add]
+        removed = [
+            (artist, db.remove_artist_from_playlist(name, artist)) for artist in remove
+        ]
+        appended = db.add_tracks_to_playlist(name, add_track) if add_track else 0
+        dropped = (
+            db.remove_tracks_from_playlist(name, remove_track) if remove_track else 0
+        )
+        if description:
+            set_playlist_description(db, name, description)
+        return PlaylistEditResult(added, removed, appended, dropped)
 
 
 def set_playlist_description(db: Database, name: str, description: str) -> None:
@@ -1427,12 +1477,12 @@ def heal_playlist(db: Database, name: str) -> dict:
 
     Raises PlaylistNotFoundError if the playlist doesn't exist.
     """
-    if not playlist_exists(db, name):
-        raise PlaylistNotFoundError(f"Playlist '{name}' not found.")
-
-    dropped_tracks = db.get_missing_tracks_in_playlist(name)
-    dropped = db.remove_missing_tracks_from_playlist(name)
-    remaining = len(db.get_playlist(name))
+    with db.playlist_edit():
+        if not playlist_exists(db, name):
+            raise PlaylistNotFoundError(f"Playlist '{name}' not found.")
+        dropped_tracks = db.get_missing_tracks_in_playlist(name)
+        dropped = db.remove_missing_tracks_from_playlist(name)
+        remaining = len(db.get_playlist(name))
     return {
         "dropped": dropped,
         "remaining": remaining,
@@ -1649,7 +1699,11 @@ def list_ipod_tracks(
     ipod_db = require_ipod(cfg)
     tracks = read_ipod_track_list(ipod_db)
     if artist:
-        tracks = [t for t in tracks if t.get("artist") == artist]
+        tracks = [
+            t
+            for t in tracks
+            if primary_artist(t.get("artist"), t.get("album_artist")) == artist
+        ]
     return tracks[offset : offset + limit]
 
 
@@ -1666,8 +1720,7 @@ def list_playlist_tracks(
     """
     if not playlist_exists(db, name):
         raise PlaylistNotFoundError(f"Playlist '{name}' not found.")
-    tracks = db.get_playlist(name)
-    return tracks[offset : offset + limit]
+    return db.get_playlist(name, limit=limit, offset=offset)
 
 
 # ---------------------------------------------------------------------------
@@ -1685,9 +1738,7 @@ def compute_diff(cfg: Config, db: Database, playlist_name: str) -> Diff:
     ipod_tracks = read_ipod_track_list(ipod_db)
     ipod_set = {_track_key(t) for t in ipod_tracks}
 
-    playlist_tracks = db.get_playlist(playlist_name)
-    if not playlist_tracks:
-        raise PlaylistNotFoundError(f"Playlist '{playlist_name}' not found.")
+    playlist_tracks = _nonempty_playlist(db, playlist_name)
 
     playlist_set = {_track_key(t) for t in playlist_tracks}
     artless = {
@@ -2482,7 +2533,7 @@ def sync_playlist_to_plex(
 
     _require_plex_config(cfg)
 
-    tracks = get_playlist(db, playlist_name)  # raises PlaylistNotFoundError
+    tracks = _nonempty_playlist(db, playlist_name)
 
     # Plex sync writes the import M3U onto the NAS share, so the share must be
     # mounted and live — remount it if it dropped (this is the one realistic
@@ -2706,13 +2757,15 @@ def pull_playlist_from_plex(
         matched_paths.append(found)
 
     description = getattr(target, "summary", "") or ""
-    db.save_playlist(name, matched_paths, description or None)
+    saved, already_exists = _store_playlist(
+        db, name, matched_paths, description or None, overwrite=overwrite
+    )
 
     return PlexPullResult(
         playlist_name=name,
         smart=is_smart,
         total_plex_tracks=len(plex_tracks) + skipped_no_path,
-        matched=len(matched_paths),
+        matched=saved,
         unmatched=len(unmatched),
         skipped_no_path=skipped_no_path,
         description=description,
@@ -3285,9 +3338,7 @@ def _read_track_metadata(db: Database, name: str) -> list[dict]:
     clickwheel playlist. ISRC isn't in the SQLite index yet (we don't
     re-scan to backfill old rows), so we read it from disk on demand.
     """
-    rows = db.get_playlist(name)
-    if not rows:
-        raise PlaylistNotFoundError(f"Playlist '{name}' not found.")
+    rows = _nonempty_playlist(db, name)
 
     from clickwheel import applemusic as _am
 
@@ -3681,7 +3732,7 @@ def pull_playlist_from_apple_music(
 
     results: list[AppleMusicPullTrack] = []
     matched_paths: list[str] = []
-    matched = unmatched = 0
+    unmatched = 0
     for t in apple_tracks:
         path, reason, conf = _resolve_apple_track_to_local(
             db,
@@ -3704,7 +3755,6 @@ def pull_playlist_from_apple_music(
         )
         if path is not None:
             matched_paths.append(path)
-            matched += 1
             # Backfill the song_map cache so subsequent push round-trips
             # for the same track don't re-do the work.
             if reason != "cache":
@@ -3715,7 +3765,9 @@ def pull_playlist_from_apple_music(
             unmatched += 1
         results.append(row)
 
-    db.save_playlist(name, matched_paths, target.description or None)
+    matched, already_exists = _store_playlist(
+        db, name, matched_paths, target.description or None, overwrite=overwrite
+    )
 
     return AppleMusicPullResult(
         playlist_name=name,
