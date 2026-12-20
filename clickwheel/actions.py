@@ -957,6 +957,16 @@ def _refresh_tags(db: Database, path: Path) -> None:
         db.commit()
 
 
+def _check_tag_target(path: Path, metadata: dict) -> None:
+    """Avoid applying a lookup to a different recording at the same path."""
+    stat = path.stat()
+    if metadata.get("mtime") is not None and (stat.st_mtime, stat.st_size) != (
+        metadata["mtime"],
+        metadata["file_size"],
+    ):
+        raise OSError("File changed during metadata lookup")
+
+
 def _album_groups(
     db: Database, target: Path
 ) -> dict[tuple[Path, str, str], dict[Path, dict]]:
@@ -1210,6 +1220,7 @@ def apply_cloud_artwork(
             # SMB share) in MutagenError, which is not an OSError, so
             # catch both: one unwritable file must not abort the pass.
             try:
+                _check_tag_target(p, metadata[p])
                 year = None if metadata[p].get("year") else match_year
                 art_done, year_done = write_album_metadata(p, art=art, year=year)
                 if art_done or year_done:
@@ -1320,12 +1331,12 @@ def apply_cloud_genres(
 
     network = pylast.LastFMNetwork(api_key=api_key)
     network_calls = 0
-    for (_, artist, album), paths in sorted(_album_groups(db, target).items()):
+    for (_, artist, album), metadata in sorted(_album_groups(db, target).items()):
         result.albums_seen += 1
         if on_album:
             on_album(f"{artist} — {album}")
 
-        if db.album_genres_complete([str(p) for p in paths]):
+        if db.album_genres_complete([str(p) for p in metadata]):
             result.albums_skipped_complete += 1
             continue
 
@@ -1366,8 +1377,9 @@ def apply_cloud_genres(
             db.save_genre_match(artist, album, genre=genre)
 
         result.albums_matched += 1
-        for p in paths:
+        for p, track in metadata.items():
             try:
+                _check_tag_target(p, track)
                 written = _write_genre_tag(p, genre)
             except Exception:
                 result.write_failed.append(str(p))
