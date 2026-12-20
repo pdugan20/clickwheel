@@ -464,6 +464,7 @@ class GenreResult:
     cache_misses: int = 0
     lookup_failed: list[str] = field(default_factory=list)
     skipped_no_credentials: bool = False
+    write_failed: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -1210,24 +1211,17 @@ def _is_junk_genre_tag(tag: str) -> bool:
 
 
 def _write_genre_tag(path: Path, genre: str) -> bool:
-    """Embed `genre` only if the file currently lacks one. Returns True
-    if a write happened."""
+    """Return False for a preexisting genre. Propagate file failures."""
     from mutagen import File as MutagenFile
 
-    try:
-        audio = MutagenFile(str(path), easy=True)
-    except Exception:
-        return False
+    audio = MutagenFile(str(path), easy=True)
     if audio is None or audio.tags is None:
-        return False
+        raise OSError("Cannot read audio tags")
     existing = audio.tags.get("genre")
     if existing and str(existing[0]).strip():
         return False
-    try:
-        audio["genre"] = genre
-        audio.save()
-    except Exception:
-        return False
+    audio["genre"] = genre
+    audio.save()
     return True
 
 
@@ -1316,7 +1310,12 @@ def apply_cloud_genres(
 
         result.albums_matched += 1
         for p in paths:
-            if _write_genre_tag(p, genre):
+            try:
+                written = _write_genre_tag(p, genre)
+            except Exception:
+                result.write_failed.append(str(p))
+                continue
+            if written:
                 _refresh_tags(db, p)
                 result.tracks_tagged += 1
 

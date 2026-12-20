@@ -147,8 +147,11 @@ def scan(
     db.close()
 
     info("")
-    _print_scan_delta(result, full)
+    if not result.errors:
+        _print_scan_delta(result, full)
     _print_stats(stats, formats, result.errors)
+    if result.errors:
+        raise typer.Exit(1)
     dim("Run `clickwheel select` to pick music for your iPod.")
 
 
@@ -365,15 +368,18 @@ def convert(
         db.close()
         raise typer.Exit(1) from exc
 
-    success(
+    (warn if result.failed else success)(
         f"Converted {len(result.converted)}, "
         f"skipped {len(result.skipped)} (already current), "
         f"failed {len(result.failed)}."
     )
     for f in result.failed:
         warn(f"  ✗ {f['path']}: {f['reason']}")
-    dim("Add them to the iPod with `clickwheel select` or `clickwheel sync`.")
+    if result.converted or result.skipped:
+        dim("Add them to the iPod with `clickwheel select` or `clickwheel sync`.")
     db.close()
+    if result.failed:
+        raise typer.Exit(1)
 
 
 @app.command(rich_help_panel="Playlists")
@@ -1047,11 +1053,11 @@ def sync_plex(
     else:
         targets = [playlist_name]
 
-    pushed_any = False
+    failed = False
     for target in targets:
         status(f"Pushing '{target}' to Plex")
         try:
-            with spinner(f"Uploading '{target}' to Plex..."):
+            with spinner(f"Uploading '{target}' to Plex"):
                 result = actions.sync_playlist_to_plex(cfg, db, target)
         except PlexExtraNotInstalledError as exc:
             error(str(exc))
@@ -1068,14 +1074,15 @@ def sync_plex(
             if not all_playlists:
                 db.close()
                 raise typer.Exit(1) from exc
+            failed = True
             continue
 
-        pushed_any = True
         unresolved = result.pushed - result.resolved
-        success(
+        (warn if unresolved > 0 else success)(
             f"  '{target}' -> Plex: {result.resolved}/{result.pushed} tracks resolved"
         )
         if unresolved > 0:
+            failed = True
             warn(
                 f"  {unresolved} track(s) weren't found in Plex's index. "
                 "They may not be scanned into Plex yet."
@@ -1083,7 +1090,7 @@ def sync_plex(
         dim(f"  M3U: {result.m3u_local_path}")
 
     db.close()
-    if all_playlists and not pushed_any:
+    if failed:
         raise typer.Exit(1)
 
 
@@ -1501,7 +1508,7 @@ def _print_stats(stats: dict, formats: list[dict], scan_errors: int) -> None:
     print_table(quality)
 
     if scan_errors:
-        warn(f"{scan_errors} files couldn't be read")
+        warn(f"{scan_errors} files or folders couldn't be read. Rerun the scan.")
 
 
 def _print_artist_table(artists: list[dict]) -> None:
@@ -1618,7 +1625,7 @@ def _run_fix(
         # The repair queries the SQLite index for broken files rather
         # than walking the filesystem, so the index needs to be fresh —
         # `maybe_auto_scan` handles that.
-        status("Step 1/3: Repairing albumartist tags...")
+        status("Step 1/3  Repairing album artist tags")
         try:
             maybe_auto_scan(cfg, db)
             repair = actions.repair_albumartist(
@@ -1630,6 +1637,7 @@ def _run_fix(
                 f"  Inspected {repair.scanned} candidate(s), repaired {repair.repaired}"
             )
             if repair.failed:
+                failed += 1
                 warn(f"  Could not repair {len(repair.failed)} file(s)")
         except Exception as exc:
             warn(f"  Repair step failed: {exc}")
@@ -1643,7 +1651,7 @@ def _run_fix(
                 f"  Cleared {cleared} cached MusicBrainz match(es) and "
                 f"{cleared_plex} Plex lookup(s)."
             )
-        status("Step 2/3: Fetching album art + dates from MusicBrainz...")
+        status("Step 2/3  Fetching album art and dates from MusicBrainz")
         try:
             art = actions.apply_cloud_artwork(
                 db,
@@ -1667,6 +1675,14 @@ def _run_fix(
                     f"  Filled from Plex ({len(art.plex_filled)}): "
                     + ", ".join(art.plex_filled)
                 )
+            if (
+                art.plex_error
+                or art.plex_failed
+                or art.lookup_failed
+                or art.art_fetch_failed
+                or art.write_failed
+            ):
+                failed += 1
             if art.plex_error:
                 warn(f"  Plex fallback skipped: {art.plex_error}")
             if art.plex_failed:
@@ -1679,7 +1695,6 @@ def _run_fix(
                     f"MusicBrainz lookup failed for {len(art.lookup_failed)} album(s)."
                     " Rerun fix to retry."
                 )
-                failed += 1
             if art.unmatched:
                 warn("  No MusicBrainz match: " + ", ".join(art.unmatched))
             if art.art_fetch_failed:
@@ -1700,7 +1715,7 @@ def _run_fix(
         if refresh_genres:
             cleared = db.clear_genre_cache()
             dim(f"  Cleared {cleared} cached genre match(es).")
-        status("Step 3/3: Fetching genres from Last.fm...")
+        status("Step 3/3  Fetching genres from Last.fm")
         try:
             genres = actions.apply_cloud_genres(
                 db,
@@ -1729,6 +1744,12 @@ def _run_fix(
                         f"Last.fm failed for {len(genres.lookup_failed)} album(s)."
                         " Rerun fix to retry."
                     )
+                if genres.write_failed:
+                    warn(
+                        f"Genre writes failed for {len(genres.write_failed)} file(s), "
+                        f"including {genres.write_failed[0]}."
+                    )
+                if genres.lookup_failed or genres.write_failed:
                     failed += 1
                 if genres.unmatched:
                     warn("  No Last.fm tags: " + ", ".join(genres.unmatched))
@@ -1741,7 +1762,8 @@ def _run_fix(
     if failed == 0:
         success("Metadata cleanup complete.")
     else:
-        warn(f"Metadata cleanup finished with {failed} step(s) that had issues.")
+        error(f"Metadata cleanup finished with errors in {failed} of 3 steps.")
+        raise typer.Exit(1)
 
 
 # ---------------------------------------------------------------------------
