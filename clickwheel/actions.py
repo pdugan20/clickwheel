@@ -593,7 +593,7 @@ def convert_tracks(
 ) -> ConvertResult:
     """Transcode the selected FLAC sources to MP3 under cfg.transcode_dir.
 
-    Skips sources whose mtime is unchanged and whose output still exists
+    Reuses indexed outputs when source, path and bitrate still match
     (unless force=True), records each conversion in the transcodes cache, and
     indexes every produced MP3 into the tracks table so it flows through the
     normal sync pipeline. Raises FfmpegNotFoundError if ffmpeg is absent.
@@ -648,21 +648,32 @@ def convert_tracks(
             dest = _fit_filename(dest)
             cached = db.get_transcode(str(src))
             previous = dest.stat() if dest.exists() else None
-            if dest.is_symlink() or (
-                previous and (not cached or cached["output_path"] != str(dest))
-            ):
-                raise OSError(f"Refusing to overwrite an unrelated file at {dest}")
-            if (
-                not force
-                and previous
-                and cached
-                and cached["source_mtime"] == src_stat.st_mtime
-                and cached["bitrate"] == use_bitrate
-                and db.get_track_mtime(str(dest))
-                == (previous.st_mtime, previous.st_size)
-            ):
-                result.skipped.append(str(src))
-                continue
+            if dest.is_symlink():
+                raise OSError(f"Refusing to replace a symlink at {dest}")
+            if previous:
+                if not cached or cached["output_path"] != str(dest):
+                    raise OSError(f"Refusing to overwrite an unrelated file at {dest}")
+                indexed = db.get_track_mtime(str(dest)) == (
+                    previous.st_mtime,
+                    previous.st_size,
+                )
+                if cached["output_mtime_ns"] is None:  # pre-upgrade cache
+                    owned = indexed
+                else:
+                    owned = (cached["output_mtime_ns"], cached["output_size"]) == (
+                        previous.st_mtime_ns,
+                        previous.st_size,
+                    )
+                if not owned:
+                    raise OSError(f"Converted file has been modified at {dest}")
+                if (
+                    not force
+                    and indexed
+                    and cached["source_mtime"] == src_stat.st_mtime
+                    and cached["bitrate"] == use_bitrate
+                ):
+                    result.skipped.append(str(src))
+                    continue
 
             # Each encoder has its own staging directory on the output volume.
             # Check the MP3 before replacing even a known prior conversion.
@@ -680,37 +691,15 @@ def convert_tracks(
                     or current.st_size != src_stat.st_size
                 ):
                     raise OSError("Source changed during conversion")
-                with db.conn:
-                    # Take the SQLite writer lock only during publication.
-                    # A competing converter may have finished during ffmpeg.
-                    db.upsert_track(scanned)
-                    if previous is None:
-                        # A competing creator wins, even outside Clickwheel.
-                        with dest.open("xb"):
-                            pass
-                    else:
-                        latest = dest.stat()
-                        if (
-                            not os.path.samestat(latest, previous)
-                            or latest.st_mtime_ns != previous.st_mtime_ns
-                            or latest.st_size != previous.st_size
-                        ):
-                            raise OSError("Output changed during conversion")
-                    try:
-                        os.replace(encoded, dest)
-                    except OSError:
-                        if previous is None:
-                            dest.unlink(missing_ok=True)
-                        raise
-                    db.record_transcode(
-                        str(src), src_stat.st_mtime, str(dest), use_bitrate
-                    )
+                _publish_conversion(
+                    db, src, src_stat, encoded, dest, previous, scanned, use_bitrate
+                )
                 result.converted.append(str(dest))
         except transcode.TranscodeError as e:
             result.failed.append(
                 {"path": str(src), "reason": e.detail or "ffmpeg error"}
             )
-        except OSError as e:
+        except (OSError, sqlite3.Error) as e:
             result.failed.append({"path": str(src), "reason": str(e)})
         finally:
             if progress_callback:
@@ -718,6 +707,74 @@ def convert_tracks(
 
     db.commit()
     return result
+
+
+def _publish_conversion(
+    db: Database,
+    src: Path,
+    src_stat: os.stat_result,
+    encoded: Path,
+    dest: Path,
+    previous: os.stat_result | None,
+    scanned: dict,
+    bitrate: int,
+) -> None:
+    """Keep the previous MP3 recoverable until SQLite commits the new index."""
+    staged = encoded.stat()
+    backup = encoded.parent / "previous"
+    if previous:
+        try:
+            os.link(dest, backup)
+        except OSError:
+            # Some removable volumes and network shares lack hard links.
+            shutil.copy2(dest, backup)
+
+    published = False
+    try:
+        with db.conn:
+            # Hold the SQLite writer lock only for publication. Prepare both
+            # rows first so an indexing failure cannot replace a working MP3.
+            db.upsert_track(scanned)
+            db.record_transcode(
+                str(src),
+                src_stat.st_mtime,
+                str(dest),
+                bitrate,
+                output_mtime_ns=staged.st_mtime_ns,
+                output_size=staged.st_size,
+                commit=False,
+            )
+            if previous:
+                latest = dest.lstat()
+                if (
+                    not os.path.samestat(latest, previous)
+                    or latest.st_mtime_ns != previous.st_mtime_ns
+                    or latest.st_size != previous.st_size
+                ):
+                    raise OSError("Output changed during conversion")
+                os.replace(encoded, dest)
+            else:
+                # Never overwrite a file created while the encoder was running.
+                try:
+                    os.link(encoded, dest)
+                except FileExistsError:
+                    raise
+                except OSError:
+                    with dest.open("xb"):
+                        pass
+                    try:
+                        os.replace(encoded, dest)
+                    except OSError:
+                        dest.unlink(missing_ok=True)
+                        raise
+            published = True
+    except (sqlite3.Error, OSError):
+        if published and dest.exists() and os.path.samestat(dest.lstat(), staged):
+            if previous:
+                os.replace(backup, dest)
+            else:
+                dest.unlink()
+        raise
 
 
 def _fit_filename(dest: Path) -> Path:

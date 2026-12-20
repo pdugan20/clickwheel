@@ -580,3 +580,65 @@ def test_concurrent_conversions_keep_completed_file(tmp_db, mock_config, monkeyp
     assert len(set(paths)) == 2
     assert existing.read_bytes() == b"other job"
     assert result.failed and tmp_db.get_transcode(str(src))["bitrate"] == 128
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("at_commit", [False, True])
+def test_cache_write_failure_preserves_destination_and_allows_retry(
+    tmp_db, mock_config, monkeypatch, existing, at_commit
+):
+    from clickwheel import actions
+
+    src = _make_flac_source(tmp_db, mock_config.music_dir)
+    dest = (
+        mock_config.transcode_dir / src.relative_to(mock_config.music_dir)
+    ).with_suffix(".mp3")
+    _patch_transcode(monkeypatch)
+    if existing:
+        actions.convert_tracks(mock_config, tmp_db, all_flac=True, bitrate=128)
+        before = dest.stat()
+    if at_commit:
+        tmp_db.conn.executescript("""
+            CREATE TABLE deferred_error(
+                track INTEGER REFERENCES tracks(id) DEFERRABLE INITIALLY DEFERRED
+            );
+            CREATE TRIGGER cache_full BEFORE INSERT ON transcodes
+            BEGIN INSERT INTO deferred_error VALUES (-1); END;
+        """)
+    else:
+        tmp_db.conn.execute("""
+            CREATE TRIGGER cache_full BEFORE INSERT ON transcodes
+            BEGIN SELECT RAISE(ABORT, 'cache full'); END
+        """)
+    result = actions.convert_tracks(mock_config, tmp_db, all_flac=True, bitrate=320)
+    reason = "FOREIGN KEY" if at_commit else "cache full"
+    assert result.failed and reason in result.failed[0]["reason"]
+    if existing:
+        assert dest.stat().st_ino == before.st_ino
+        assert tmp_db.get_transcode(str(src))["bitrate"] == 128
+    else:
+        assert not dest.exists()
+        assert tmp_db.get_transcode(str(src)) is None
+        assert str(dest) not in tmp_db.get_all_tracked_paths()
+    tmp_db.conn.execute("DROP TRIGGER cache_full")
+    retry = actions.convert_tracks(mock_config, tmp_db, all_flac=True, bitrate=320)
+    assert retry.converted == [str(dest)]
+
+
+@pytest.mark.parametrize("rescan", [False, True])
+def test_replaced_output_no_longer_belongs_to_converter(
+    tmp_db, mock_config, monkeypatch, rescan
+):
+    from clickwheel import actions
+
+    _make_flac_source(tmp_db, mock_config.music_dir)
+    _patch_transcode(monkeypatch)
+    result = actions.convert_tracks(mock_config, tmp_db, all_flac=True)
+    dest = Path(result.converted[0])
+    replacement = MP3_BYTES * 2
+    dest.write_bytes(replacement)
+    if rescan:
+        actions.scan_library(mock_config, tmp_db, full=True)
+    second = actions.convert_tracks(mock_config, tmp_db, all_flac=True, force=True)
+    assert second.failed and not second.converted
+    assert dest.read_bytes() == replacement

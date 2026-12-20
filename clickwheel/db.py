@@ -146,14 +146,15 @@ CREATE TABLE IF NOT EXISTS plex_art_lookups (
 );
 
 -- FLAC→MP3 transcode cache. Maps a source FLAC path (+ its mtime at
--- conversion time) to the MP3 written under cfg.transcode_dir. A re-run of
--- `clickwheel convert` skips a source whose mtime is unchanged and whose
--- output still exists, unless --force. CREATE IF NOT EXISTS covers existing
--- DBs, so no _migrate() entry is needed.
+-- conversion time) to the MP3 written under cfg.transcode_dir. Keep the
+-- encoder's stat data independent of scans so replacing a file at the same
+-- path does not give the converter ownership of the replacement.
 CREATE TABLE IF NOT EXISTS transcodes (
     source_path  TEXT PRIMARY KEY,
     source_mtime REAL NOT NULL,
     output_path  TEXT NOT NULL,
+    output_mtime_ns INTEGER,
+    output_size INTEGER,
     bitrate      INTEGER NOT NULL,
     converted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -225,6 +226,13 @@ class Database:
                 "ALTER TABLE scrobble_cache ADD COLUMN submission_started_at TIMESTAMP"
             )
 
+        transcode_columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(transcodes)")
+        }
+        for field in ("output_mtime_ns", "output_size"):
+            if field not in transcode_columns:
+                self.conn.execute(f"ALTER TABLE transcodes ADD COLUMN {field} INTEGER")
+
         # Older releases left gaps when tracks were removed. Normalize once
         # so position is a zero-based page cursor, without editing timestamps.
         if self.conn.execute("PRAGMA user_version").fetchone()[0] == 0:
@@ -266,22 +274,42 @@ class Database:
         self.conn.commit()
 
     def record_transcode(
-        self, source_path: str, source_mtime: float, output_path: str, bitrate: int
+        self,
+        source_path: str,
+        source_mtime: float,
+        output_path: str,
+        bitrate: int,
+        *,
+        output_mtime_ns: int | None = None,
+        output_size: int | None = None,
+        commit: bool = True,
     ) -> None:
-        """Upsert a FLAC→MP3 conversion record."""
+        """Upsert a conversion, optionally within the publication transaction."""
         self.conn.execute(
             """
-            INSERT INTO transcodes (source_path, source_mtime, output_path, bitrate)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO transcodes (
+                source_path, source_mtime, output_path, bitrate,
+                output_mtime_ns, output_size
+            ) VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(source_path) DO UPDATE SET
                 source_mtime = excluded.source_mtime,
                 output_path = excluded.output_path,
                 bitrate = excluded.bitrate,
+                output_mtime_ns = excluded.output_mtime_ns,
+                output_size = excluded.output_size,
                 converted_at = CURRENT_TIMESTAMP
             """,
-            (source_path, source_mtime, output_path, bitrate),
+            (
+                source_path,
+                source_mtime,
+                output_path,
+                bitrate,
+                output_mtime_ns,
+                output_size,
+            ),
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def get_transcode(self, source_path: str) -> dict | None:
         """Return the transcode record for a source FLAC path, or None."""
