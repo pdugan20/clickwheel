@@ -20,6 +20,7 @@ import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 
 from clickwheel.config import Config
 from clickwheel.db import Database, UnknownPlaylistPathsError, fold_text
@@ -91,6 +92,18 @@ class PlaylistNotFoundError(ClickwheelError):
 
 class PlaylistEmptyError(PlaylistNotFoundError):
     """The playlist exists but the requested operation requires tracks."""
+
+
+class AmbiguousTrackError(ClickwheelError):
+    """More than one recording on the device matches the requested track."""
+
+
+class UnsupportedTrackError(ClickwheelError):
+    """An explicit conversion is required before sending a track to the iPod."""
+
+
+class TransferCancelledError(ClickwheelError):
+    """The transfer was stopped before the database write began."""
 
 
 class IpodNotFoundError(ClickwheelError):
@@ -322,6 +335,8 @@ class Diff:
     unchanged: list[tuple[str, str, str]] = field(default_factory=list)
     artwork_sources: list[dict] = field(default_factory=list)
     device_playlist_matches: bool = False
+    device_playlist_ids: list[int] | None = None
+    playlist_tracks: list[dict] | None = None
 
     @property
     def add_size_bytes(self) -> int:
@@ -360,6 +375,9 @@ class SyncResult:
     # device but the iPod won't see them yet. Renamed from `db_write_ok`
     # to keep user-facing copy free of the iTunesDB acronym.
     library_updated: bool = True
+    # Preserve the approved write across a retry, even if the local playlist changes.
+    playlist_specs: list[IpodPlaylistSpec] = field(default_factory=list)
+    overwrite_playlist_names: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -377,15 +395,15 @@ class RemoveResult:
     """Outcome of a remove_*_from_ipod call.
 
     `removed` is the iPod-side track records (artist/album/title/location)
-    that were dropped from the iTunesDB AND whose physical files were
-    unlinked. `not_matched` is the inputs that didn't correspond to any
-    iPod track. `bytes_freed` is the sum of file sizes for `removed`.
+    that were dropped from the iTunesDB. `bytes_freed` counts only files
+    that were successfully unlinked after the database update.
     """
 
     removed: list[dict] = field(default_factory=list)
     not_matched: list[str] = field(default_factory=list)
     bytes_freed: int = 0
     library_updated: bool = True
+    cleanup_failed: int = 0
 
 
 @dataclass
@@ -1617,7 +1635,10 @@ def require_ipod(cfg: Config) -> dict:
         raise IpodNotFoundError(
             "No iPod found. Make sure it's plugged in and shows up in Finder."
         )
-    return read_ipod(cfg.ipod_mount)
+    try:
+        return read_ipod(cfg.ipod_mount)
+    except (OSError, ValueError) as exc:
+        raise IpodNotFoundError(f"Cannot read the iPod library. {exc}") from exc
 
 
 def read_ipod_track_list(ipod_db: dict) -> list[dict]:
@@ -1732,24 +1753,72 @@ def _track_key(track: dict) -> tuple[str, str, str]:
     return track.get("artist") or "", track.get("album") or "", track.get("title") or ""
 
 
+def _numbers(track: dict) -> tuple[int, int]:
+    return (
+        track.get("disc_number") or track.get("discNumber") or 0,
+        track.get("track_number") or track.get("trackNumber") or 0,
+    )
+
+
+class _Recordings:
+    """Match tags from either SQLite or the iPod, tolerating absent numbers."""
+
+    def __init__(self, tracks: list[dict]) -> None:
+        self.by_title: dict[tuple[str, str, str], list[dict]] = {}
+        for track in tracks:
+            self.by_title.setdefault(_track_key(track), []).append(track)
+
+    def match(self, track: dict) -> dict | None:
+        available = self.by_title.get(_track_key(track), [])
+        numbers = _numbers(track)
+        matches = [
+            candidate
+            for candidate in available
+            if all(
+                not a or not b or a == b
+                for a, b in zip(numbers, _numbers(candidate), strict=True)
+            )
+        ]
+        if len(matches) > 1:
+            raise AmbiguousTrackError(
+                f"Ambiguous iPod recording for '{track.get('title')}'. "
+                "Check the disc and track numbers before trying again."
+            )
+        return matches[0] if matches else None
+
+
+def _require_playable(tracks: list[dict]) -> None:
+    if any(
+        (t.get("format") or "").casefold() == "flac"
+        or (t.get("path") or "").casefold().endswith(".flac")
+        for t in tracks
+    ):
+        raise UnsupportedTrackError(
+            "The iPod cannot play FLAC. Run `clickwheel convert` "
+            "and select the MP3 files."
+        )
+
+
 def compute_diff(cfg: Config, db: Database, playlist_name: str) -> Diff:
-    """Compare playlist membership and indexed cover availability with the iPod."""
+    """Freeze the ordered playlist used for the preview, copying and writing."""
+    from clickwheel.ipod import get_ipod_playlists
+
     ipod_db = require_ipod(cfg)
-    ipod_tracks = read_ipod_track_list(ipod_db)
-    ipod_set = {_track_key(t) for t in ipod_tracks}
-
     playlist_tracks = _nonempty_playlist(db, playlist_name)
-
-    playlist_set = {_track_key(t) for t in playlist_tracks}
-    artless = {
-        _track_key(t)
-        for t in ipod_tracks
-        if t.get("dbid") and not t.get("mhiiLink") and not t.get("artworkBySongID")
-    }
+    _require_playable(playlist_tracks)
+    ipod_tracks = read_ipod_track_list(ipod_db)
+    index = _Recordings(ipod_tracks)
+    pairs = [(t, index.match(t)) for t in playlist_tracks]
+    matched = [found for _, found in pairs if found is not None]
+    matched_ids = {id(t) for t in matched}
+    expected = [t.get("trackID") for t in matched]
     sources = [
         t
-        for t in playlist_tracks
-        if _track_key(t) in artless
+        for t, found in pairs
+        if found
+        and found.get("dbid")
+        and not found.get("mhiiLink")
+        and not found.get("artworkBySongID")
         and t.get("path")
         and t.get("has_art")
         and not t.get("missing_since")
@@ -1766,26 +1835,31 @@ def compute_diff(cfg: Config, db: Database, playlist_name: str) -> Diff:
 
     # Library membership alone does not establish that this playlist
     # exists on the device or contains the requested tracks in order.
-    device_playlist_matches = False
-    if sources:
-        from clickwheel.ipod import get_ipod_playlists
-
-        by_id = {t["trackID"]: _track_key(t) for t in ipod_tracks if t.get("trackID")}
-        expected = [_track_key(t) for t in playlist_tracks]
-        device_playlist_matches = any(
-            p["name"] == playlist_name
-            and not p["is_smart"]
-            and [by_id.get(tid) for tid in p["item_track_ids"]] == expected
+    device_playlist_ids = next(
+        (
+            p["item_track_ids"]
             for p in get_ipod_playlists(ipod_db)
-        )
+            if p["name"] == playlist_name and not p["is_smart"]
+        ),
+        None,
+    )
+    device_playlist_matches = (
+        len(matched) == len(playlist_tracks)
+        and None not in expected
+        and device_playlist_ids == expected
+    )
 
     return Diff(
         playlist=playlist_name,
-        to_add=[t for t in playlist_tracks if _track_key(t) not in ipod_set],
-        to_remove=sorted(ipod_set - playlist_set),
-        unchanged=sorted(playlist_set & ipod_set),
+        playlist_tracks=playlist_tracks,
+        to_add=[t for t, found in pairs if found is None],
+        to_remove=sorted(
+            _track_key(t) for t in ipod_tracks if id(t) not in matched_ids
+        ),
+        unchanged=sorted(_track_key(t) for t in matched),
         artwork_sources=sources,
         device_playlist_matches=device_playlist_matches,
+        device_playlist_ids=device_playlist_ids,
     )
 
 
@@ -1800,6 +1874,46 @@ def backfill_ipod_artwork(cfg: Config, diff: Diff) -> bool:
     return write_ipod_db(cfg.ipod_mount, [], artwork_sources=diff.artwork_sources)
 
 
+def _check_cancelled(cancelled: Event | None) -> None:
+    if cancelled is not None and cancelled.is_set():
+        raise TransferCancelledError("iPod transfer cancelled.")
+
+
+def _copy_tracks(
+    cfg: Config,
+    tracks: list[dict],
+    on_event: Callable[[SyncEvent], None] | None,
+    cancelled: Event | None,
+) -> tuple[list[tuple[dict, str]], list[dict]]:
+    from clickwheel.ipod.sync import copy_tracks_to_ipod, unlink_ipod_track_files
+
+    _require_playable(tracks)
+    _check_cancelled(cancelled)
+    if not tracks:
+        return [], []
+    size = sum(t.get("file_size") or 0 for t in tracks)
+    free = shutil.disk_usage(str(cfg.ipod_mount)).free
+    if size > free:
+        raise InsufficientSpaceError(
+            f"Not enough space on iPod. Need {size} bytes but only {free} free."
+        )
+
+    def progress(current: int, total: int, ok: bool = True) -> bool:
+        if on_event and 1 <= current <= len(tracks):
+            on_event(SyncEvent(current, total, tracks[current - 1], ok))
+        return not (cancelled and cancelled.is_set())
+
+    copied, failed = copy_tracks_to_ipod(tracks, cfg.ipod_mount, progress)
+    if cancelled and cancelled.is_set():
+        # The copy engine reserves a fresh file for each track. Before the
+        # database write these files belong exclusively to this transfer.
+        unlink_ipod_track_files(
+            cfg.ipod_mount, [f":iPod_Control:Music:{rel}" for _, rel in copied]
+        )
+        raise TransferCancelledError("iPod transfer cancelled.")
+    return copied, failed
+
+
 def sync_playlist(
     cfg: Config,
     db: Database,
@@ -1809,6 +1923,7 @@ def sync_playlist(
     on_event: Callable[[SyncEvent], None] | None = None,
     on_conflict: str | None = None,
     target_name: str | None = None,
+    cancelled: Event | None = None,
 ) -> SyncResult:
     """Copy a playlist to the iPod and create/update the matching
     iPod-side playlist under Music → Playlists on the device.
@@ -1843,26 +1958,30 @@ def sync_playlist(
     InsufficientSpaceError, PlaylistConflictError.
     """
     from clickwheel.ipod import get_ipod_playlists
-    from clickwheel.ipod.sync import copy_tracks_to_ipod, write_ipod_db
 
     ensure_library_available(cfg)
 
     if diff is None:
         diff = compute_diff(cfg, db, playlist_name)
 
-    missing = db.get_missing_tracks_in_playlist(playlist_name)
-    if missing:
-        to_add_paths = {t["path"] for t in diff.to_add}
-        blocking = [t for t in missing if t["path"] in to_add_paths]
-        if blocking:
-            raise MissingTracksError(
-                f"{len(blocking)} track(s) in '{playlist_name}' reference "
-                "files that no longer exist on disk. Run `clickwheel heal "
-                f"{playlist_name}` (or the heal_playlist MCP tool) to drop "
-                "the dead references, then re-add via `clickwheel edit "
-                "--add` or `add_artist_to_playlist`.",
-                blocking,
-            )
+    if diff.playlist != playlist_name:
+        raise ClickwheelError("The preview belongs to a different playlist.")
+    playlist_tracks = diff.playlist_tracks
+    if playlist_tracks is None:
+        playlist_tracks = db.get_playlist(playlist_name)
+    _require_playable(playlist_tracks)
+    paths = {t["path"] for t in diff.to_add}
+    blocking = [
+        t for t in playlist_tracks if t["path"] in paths and t.get("missing_since")
+    ]
+    if blocking:
+        raise MissingTracksError(
+            f"{len(blocking)} track(s) in '{playlist_name}' reference files "
+            f"that no longer exist on disk. Run `clickwheel heal {playlist_name}` "
+            "or use heal_playlist to drop the dead references.",
+            blocking,
+        )
+    _check_cancelled(cancelled)
 
     # Determine the target iPod playlist name and check for conflict
     # before touching anything destructive.
@@ -1886,7 +2005,14 @@ def sync_playlist(
         ipod_playlist_name = playlist_name
 
     conflicting = existing_by_name.get(ipod_playlist_name)
-    if conflicting and on_conflict not in {"merge", "replace", "rename"}:
+    if conflicting and (
+        on_conflict not in {"merge", "replace", "rename"}
+        or conflicting.get("is_smart")
+        or (
+            diff.playlist_tracks is not None
+            and conflicting.get("item_track_ids") != diff.device_playlist_ids
+        )
+    ):
         raise PlaylistConflictError(
             f"An iPod playlist named '{ipod_playlist_name}' already "
             f"exists with {conflicting['track_count']} track(s). Re-call "
@@ -1896,29 +2022,6 @@ def sync_playlist(
             existing_track_count=conflicting["track_count"],
         )
 
-    to_add = diff.to_add
-    add_size = diff.add_size_bytes
-
-    ipod_stat = shutil.disk_usage(str(cfg.ipod_mount))
-    if add_size > ipod_stat.free:
-        raise InsufficientSpaceError(
-            f"Not enough space on iPod. "
-            f"Need {add_size} bytes but only {ipod_stat.free} free."
-        )
-
-    total_count = len(to_add)
-
-    def _on_progress(current: int, total: int) -> None:
-        if on_event is None or current < 1 or current > total_count:
-            return
-        track = to_add[current - 1]
-        on_event(SyncEvent(current=current, total=total_count, track=track, ok=True))
-
-    copied, failed = copy_tracks_to_ipod(to_add, cfg.ipod_mount, _on_progress)
-
-    # Build the playlist spec for write_ipod_db. The full playlist (not
-    # just to_add) is what we want as the iPod-side playlist contents.
-    playlist_tracks = db.get_playlist(playlist_name)
     spec = IpodPlaylistSpec(name=ipod_playlist_name, tracks=playlist_tracks)
 
     # For merge: union with existing iPod tracks (preserve order, append
@@ -1931,39 +2034,42 @@ def sync_playlist(
         track_id_to_record = {t.get("trackID"): t for t in existing_tracks}
         # Keep the device order, but use the local record (including its
         # source path) for overlapping tracks so they can receive artwork.
-        local: dict[tuple[str, str, str], dict] = {}
+        index = _Recordings(existing_tracks)
+        local: dict[tuple, dict] = {}
         for record in playlist_tracks:
-            key = _track_key(record)
+            match = index.match(record)
+            key = (_track_key(record), _numbers(match or record))
             if key not in local or (
                 record.get("has_art") and not record.get("missing_since")
             ):
                 local[key] = record
-        seen: set[tuple[str, str, str]] = set()
+        seen: set[tuple] = set()
         merged: list[dict] = []
         for tid in conflicting["item_track_ids"]:
             existing = track_id_to_record.get(tid)
             if not existing:
-                continue
-            triple = _track_key(existing)
-            if triple not in seen:
-                seen.add(triple)
-                merged.append(local.get(triple, existing))
+                raise ClickwheelError(
+                    "Could not read every track in the iPod playlist."
+                )
+            key = (_track_key(existing), _numbers(existing))
+            if key not in seen:
+                seen.add(key)
+                merged.append(local.get(key, existing))
         merged.extend(t for key, t in local.items() if key not in seen)
         spec = IpodPlaylistSpec(name=ipod_playlist_name, tracks=merged)
 
-    db_ok = write_ipod_db(
-        cfg.ipod_mount,
-        copied,
-        playlist_specs=[spec],
-        overwrite_playlist_names=overwrite_names,
-    )
-
-    return SyncResult(
+    copied, failed = _copy_tracks(cfg, diff.to_add, on_event, cancelled)
+    # Never replace a named playlist with a partial copy. Successfully
+    # copied tracks can still be added to the device library.
+    result = SyncResult(
         copied=copied,
         failed=failed,
         kept_in_place_count=len(diff.to_remove),
-        library_updated=db_ok,
+        playlist_specs=[] if failed else [spec],
+        overwrite_playlist_names=set() if failed else overwrite_names,
     )
+    result.library_updated = retry_ipod_db_write(cfg, result)
+    return result
 
 
 def add_tracks_to_ipod(
@@ -1972,6 +2078,7 @@ def add_tracks_to_ipod(
     paths: list[str],
     *,
     on_event: Callable[[SyncEvent], None] | None = None,
+    cancelled: Event | None = None,
 ) -> SyncResult:
     """Push specific tracks to the iPod's library without creating a playlist.
 
@@ -1999,10 +2106,10 @@ def add_tracks_to_ipod(
         New tracks won't fit.
     """
     from clickwheel.ipod import get_ipod_tracks
-    from clickwheel.ipod.sync import copy_tracks_to_ipod, write_ipod_db
 
     ensure_library_available(cfg)
 
+    paths = list(dict.fromkeys(paths))
     # Resolve paths → full track records via the library DB.
     tracks: list[dict] = []
     unknown: list[str] = []
@@ -2033,73 +2140,62 @@ def add_tracks_to_ipod(
             missing,
         )
 
-    # Diff against the iPod so we don't re-copy tracks that are already there.
-    ipod_db = require_ipod(cfg)
-    ipod_tracks = get_ipod_tracks(ipod_db)
-    ipod_set = {
-        (t.get("artist") or "", t.get("album") or "", t.get("title") or "")
-        for t in ipod_tracks
-    }
-    to_add = [
-        t
-        for t in tracks
-        if (t["artist"] or "", t["album"] or "", t["title"] or "") not in ipod_set
-    ]
-
-    add_size = sum(t.get("file_size") or 0 for t in to_add)
-    ipod_stat = shutil.disk_usage(str(cfg.ipod_mount))
-    if add_size > ipod_stat.free:
-        raise InsufficientSpaceError(
-            f"Not enough space on iPod. "
-            f"Need {add_size} bytes but only {ipod_stat.free} free."
-        )
-
-    total_count = len(to_add)
-
-    def _on_progress(current: int, total: int) -> None:
-        if on_event is None or current < 1 or current > total_count:
-            return
-        track = to_add[current - 1]
-        on_event(SyncEvent(current=current, total=total_count, track=track, ok=True))
-
-    copied, failed = copy_tracks_to_ipod(to_add, cfg.ipod_mount, _on_progress)
-    db_ok = write_ipod_db(cfg.ipod_mount, copied)
-
-    # kept_in_place_count: how many requested tracks were already there.
-    already_present = len(tracks) - len(to_add)
-    return SyncResult(
+    _require_playable(tracks)
+    _check_cancelled(cancelled)
+    index = _Recordings(get_ipod_tracks(require_ipod(cfg)))
+    to_add = [t for t in tracks if index.match(t) is None]
+    copied, failed = _copy_tracks(cfg, to_add, on_event, cancelled)
+    result = SyncResult(
         copied=copied,
         failed=failed,
-        kept_in_place_count=already_present,
-        library_updated=db_ok,
+        kept_in_place_count=len(tracks) - len(to_add),
     )
+    result.library_updated = retry_ipod_db_write(cfg, result)
+    return result
 
 
-def _match_ipod_tracks_by_triples(
-    ipod_tracks: list[dict],
-    triples: list[tuple[str, str, str]],
-) -> tuple[list[dict], list[tuple[str, str, str]]]:
-    """Return (matched_ipod_tracks, unmatched_triples).
+def _remove_recordings(
+    cfg: Config,
+    matched: list[dict],
+    not_matched: list[str],
+    on_event: Callable[[RemoveEvent], None] | None,
+    cancelled: Event | None,
+) -> RemoveResult:
+    from clickwheel.ipod.sync import unlink_ipod_track_files, write_ipod_db
 
-    Matches by (artist, album, title) — the same identity key sync uses.
-    """
-    by_triple: dict[tuple[str, str, str], dict] = {}
-    for t in ipod_tracks:
-        key = (
-            (t.get("artist") or ""),
-            (t.get("album") or ""),
-            (t.get("title") or ""),
-        )
-        by_triple[key] = t
-    matched: list[dict] = []
-    unmatched: list[tuple[str, str, str]] = []
-    for triple in triples:
-        rec = by_triple.get(triple)
-        if rec is None:
-            unmatched.append(triple)
-        else:
-            matched.append(rec)
-    return matched, unmatched
+    by_location: dict[str, dict] = {}
+    for t in matched:
+        if not t.get("location"):
+            raise ClickwheelError(
+                "Cannot remove an iPod track without a file location."
+            )
+        by_location[t["location"]] = t
+    result = RemoveResult(not_matched=not_matched)
+    _check_cancelled(cancelled)
+    if not by_location:
+        return result
+    result.library_updated = write_ipod_db(
+        cfg.ipod_mount, copied_tracks=[], remove_track_locations=set(by_location)
+    )
+    for i, (location, t) in enumerate(by_location.items(), 1):
+        unlinked = False
+        if result.library_updated:
+            unlinked = bool(unlink_ipod_track_files(cfg.ipod_mount, [location]))
+            if unlinked:
+                result.bytes_freed += t.get("size") or 0
+            else:
+                result.cleanup_failed += 1
+            result.removed.append(
+                {
+                    "artist": t.get("artist"),
+                    "album": t.get("album"),
+                    "title": t.get("title"),
+                    "size_bytes": t.get("size") or 0,
+                }
+            )
+        if on_event:
+            on_event(RemoveEvent(i, len(by_location), t, unlinked))
+    return result
 
 
 def remove_tracks_from_ipod(
@@ -2108,6 +2204,7 @@ def remove_tracks_from_ipod(
     paths: list[str],
     *,
     on_event: Callable[[RemoveEvent], None] | None = None,
+    cancelled: Event | None = None,
 ) -> RemoveResult:
     """Remove specific tracks from the iPod's library.
 
@@ -2132,7 +2229,6 @@ def remove_tracks_from_ipod(
     device, the file just lingers as orphan bytes — won't crash).
     """
     from clickwheel.ipod import get_ipod_tracks
-    from clickwheel.ipod.sync import unlink_ipod_track_files, write_ipod_db
 
     if not cfg.music_dir.is_dir():
         raise LibraryNotFoundError(
@@ -2140,65 +2236,21 @@ def remove_tracks_from_ipod(
             "Mount the share before removing tracks."
         )
 
-    # Resolve clickwheel paths → (artist, album, title) triples via the
-    # library DB. We don't error on unknown paths here — they're added
-    # to `not_matched` so the caller can surface them and decide.
-    triples: list[tuple[str, str, str]] = []
+    index = _Recordings(get_ipod_tracks(require_ipod(cfg)))
+    matched: list[dict] = []
     not_matched: list[str] = []
-    for path in paths:
+    for path in dict.fromkeys(paths):
         row = db.conn.execute(
-            "SELECT artist, album, title FROM tracks WHERE path = ?", (path,)
+            "SELECT artist, album, title, disc_number, track_number FROM tracks "
+            "WHERE path = ?",
+            (path,),
         ).fetchone()
-        if row is None:
+        match = index.match(dict(row)) if row else None
+        if match is None:
             not_matched.append(path)
-            continue
-        triples.append((row["artist"] or "", row["album"] or "", row["title"] or ""))
-
-    ipod_db = require_ipod(cfg)
-    ipod_tracks = get_ipod_tracks(ipod_db)
-    matched, unmatched_triples = _match_ipod_tracks_by_triples(ipod_tracks, triples)
-    # Report triples-not-on-iPod back as path-shaped strings so the
-    # caller can list them. We don't have the original path for these
-    # (we did already resolve to triples), so format the triple instead.
-    for at, al, ti in unmatched_triples:
-        not_matched.append(f"{at} — {ti} ({al})")
-
-    total = len(matched)
-    locations: list[str] = []
-    for i, t in enumerate(matched, start=1):
-        loc = t.get("location") or ""
-        if loc:
-            locations.append(loc)
-        if on_event:
-            on_event(RemoveEvent(current=i, total=total, track=t, ok=True))
-
-    bytes_freed = sum(t.get("size") or 0 for t in matched)
-
-    # Rewrite iTunesDB without the removed tracks.
-    library_updated = write_ipod_db(
-        cfg.ipod_mount,
-        copied_tracks=[],
-        remove_track_locations=set(locations),
-    )
-
-    # Unlink the physical files. Best-effort.
-    if library_updated and locations:
-        unlink_ipod_track_files(cfg.ipod_mount, locations)
-
-    return RemoveResult(
-        removed=[
-            {
-                "artist": t.get("artist"),
-                "album": t.get("album"),
-                "title": t.get("title"),
-                "size_bytes": t.get("size") or 0,
-            }
-            for t in matched
-        ],
-        not_matched=not_matched,
-        bytes_freed=bytes_freed,
-        library_updated=library_updated,
-    )
+        else:
+            matched.append(match)
+    return _remove_recordings(cfg, matched, not_matched, on_event, cancelled)
 
 
 def remove_artist_from_ipod(
@@ -2206,6 +2258,7 @@ def remove_artist_from_ipod(
     artist: str,
     *,
     on_event: Callable[[RemoveEvent], None] | None = None,
+    cancelled: Event | None = None,
 ) -> RemoveResult:
     """Drop every iPod track whose canonical lead artist matches.
 
@@ -2220,7 +2273,6 @@ def remove_artist_from_ipod(
     Errors: IpodNotFoundError.
     """
     from clickwheel.ipod import get_ipod_tracks
-    from clickwheel.ipod.sync import unlink_ipod_track_files, write_ipod_db
 
     ipod_db = require_ipod(cfg)
     ipod_tracks = get_ipod_tracks(ipod_db)
@@ -2230,43 +2282,7 @@ def remove_artist_from_ipod(
         for t in ipod_tracks
         if primary_artist(t.get("artist"), t.get("album_artist")) == artist
     ]
-    total = len(matched)
-    if total == 0:
-        return RemoveResult(
-            removed=[], not_matched=[], bytes_freed=0, library_updated=True
-        )
-
-    locations: list[str] = []
-    for i, t in enumerate(matched, start=1):
-        loc = t.get("location") or ""
-        if loc:
-            locations.append(loc)
-        if on_event:
-            on_event(RemoveEvent(current=i, total=total, track=t, ok=True))
-
-    bytes_freed = sum(t.get("size") or 0 for t in matched)
-    library_updated = write_ipod_db(
-        cfg.ipod_mount,
-        copied_tracks=[],
-        remove_track_locations=set(locations),
-    )
-    if library_updated and locations:
-        unlink_ipod_track_files(cfg.ipod_mount, locations)
-
-    return RemoveResult(
-        removed=[
-            {
-                "artist": t.get("artist"),
-                "album": t.get("album"),
-                "title": t.get("title"),
-                "size_bytes": t.get("size") or 0,
-            }
-            for t in matched
-        ],
-        not_matched=[],
-        bytes_freed=bytes_freed,
-        library_updated=library_updated,
-    )
+    return _remove_recordings(cfg, matched, [], on_event, cancelled)
 
 
 def remove_ipod_playlist(cfg: Config, name: str) -> RemoveResult:
@@ -2306,10 +2322,20 @@ def remove_ipod_playlist(cfg: Config, name: str) -> RemoveResult:
     )
 
 
-def retry_ipod_db_write(cfg: Config, copied: list[tuple[dict, str]]) -> bool:
+def retry_ipod_db_write(cfg: Config, result: SyncResult) -> bool:
+    """Install the original copy and playlist plan without reading SQLite again."""
     from clickwheel.ipod.sync import write_ipod_db
 
-    return write_ipod_db(cfg.ipod_mount, copied)
+    if result.playlist_specs:
+        return write_ipod_db(
+            cfg.ipod_mount,
+            result.copied,
+            playlist_specs=result.playlist_specs,
+            overwrite_playlist_names=result.overwrite_playlist_names,
+        )
+    if result.copied:
+        return write_ipod_db(cfg.ipod_mount, result.copied)
+    return not result.failed
 
 
 def eject_ipod(cfg: Config) -> dict:

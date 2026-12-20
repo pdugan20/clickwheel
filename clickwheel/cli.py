@@ -20,11 +20,9 @@ from clickwheel.actions import (
     AppleMusicUnreachableError,
     EjectFailedError,
     FfmpegNotFoundError,
-    InsufficientSpaceError,
     IpodNotFoundError,
     LastfmNotConfiguredError,
     LibraryNotFoundError,
-    MissingTracksError,
     PlaylistAlreadyExistsError,
     PlaylistNotFoundError,
     PlexExtraNotInstalledError,
@@ -821,14 +819,14 @@ def diff(
 
     try:
         d = actions.compute_diff(cfg, db, playlist_name)
-    except (PlaylistNotFoundError, IpodNotFoundError) as exc:
+    except actions.ClickwheelError as exc:
         error(str(exc))
         db.close()
         raise typer.Exit(1) from exc
 
     summary = (
         f"{len(d.to_add)} to add, "
-        f"{len(d.to_remove)} to remove, "
+        f"{len(d.to_remove)} kept outside this playlist, "
         f"{len(d.unchanged)} already on iPod"
     )
     print_panel(summary, title=f"Diff: {playlist_name}", style="cyan")
@@ -845,7 +843,7 @@ def diff(
 
     if d.to_remove:
         info("")
-        rm_table = table(title="[red]- To Remove[/red]")
+        rm_table = table(title="Kept on iPod")
         rm_table.add_column("Artist")
         rm_table.add_column("Album")
         rm_table.add_column("Title")
@@ -855,7 +853,10 @@ def diff(
 
     if d.artwork_sources:
         info(f"Missing artwork on {len(d.artwork_sources)} tracks with local covers.")
-    elif not d.to_add and not d.to_remove:
+    if not d.device_playlist_matches:
+        verb = "Replace" if d.device_playlist_ids is not None else "Create"
+        info(f"{verb} playlist '{playlist_name}' on the iPod.")
+    elif not d.artwork_sources:
         confirm("Your iPod matches this playlist.")
 
     db.close()
@@ -880,33 +881,21 @@ def sync(
 
     try:
         d = actions.compute_diff(cfg, db, playlist_name)
-    except (PlaylistNotFoundError, IpodNotFoundError) as exc:
+    except actions.ClickwheelError as exc:
         error(str(exc))
         db.close()
         raise typer.Exit(1) from exc
 
-    # Pre-flight: any tracks in the playlist that are flagged missing on
-    # disk? Bail with a clear pointer at `clickwheel heal` so the user
-    # doesn't sit through per-file timeouts.
-    missing_in_playlist = db.get_missing_tracks_in_playlist(playlist_name)
-    if missing_in_playlist:
-        to_add_keys = {
-            (t["artist"] or "", t["album"] or "", t["title"] or "") for t in d.to_add
-        }
-        blocking = [
-            t
-            for t in missing_in_playlist
-            if (t["artist"] or "", t["album"] or "", t["title"] or "") in to_add_keys
-        ]
-        if blocking:
-            error(
-                f"{len(blocking)} track(s) in '{playlist_name}' reference "
-                "files that no longer exist on disk."
-            )
-            warn(f"Run `clickwheel heal {playlist_name}` to drop the dead refs, ")
-            warn("then re-add the artist with `clickwheel edit --add`.")
-            db.close()
-            raise typer.Exit(1)
+    # Use the approved rows, including the missing flags read in that snapshot.
+    blocking = [t for t in d.to_add if t.get("missing_since")]
+    if blocking:
+        error(
+            f"{len(blocking)} track(s) in '{playlist_name}' reference "
+            "files that no longer exist on disk."
+        )
+        warn(f"Run `clickwheel heal {playlist_name}` to drop the dead references.")
+        db.close()
+        raise typer.Exit(1)
 
     status(f"Syncing playlist '{playlist_name}' to iPod")
     info(
@@ -916,20 +905,23 @@ def sync(
 
     if d.artwork_sources:
         info(f"  Fill missing artwork for {len(d.artwork_sources)} tracks")
-        if not d.device_playlist_matches:
-            info(f"  Sync playlist '{playlist_name}' on the iPod")
+    replace = not d.device_playlist_matches and d.device_playlist_ids is not None
+    if not d.device_playlist_matches:
+        verb = "Replace" if replace else "Create"
+        info(f"  {verb} playlist '{playlist_name}' on the iPod")
 
     if dry_run:
         warn("Dry run — nothing was changed.")
         db.close()
         return
 
-    if not d.to_add and not d.to_remove and not d.artwork_sources:
+    if d.device_playlist_matches and not d.to_add and not d.artwork_sources:
         confirm("Your iPod is up to date.")
         db.close()
         return
 
-    if not typer.confirm("Proceed with sync?", default=True):
+    prompt = "Replace the existing iPod playlist?" if replace else "Proceed with sync?"
+    if not typer.confirm(prompt, default=not replace):
         info("Cancelled.")
         db.close()
         return
@@ -968,35 +960,25 @@ def sync(
                     event.track["artist"] or "?",
                     event.track["title"] or "?",
                     size,
-                    "[green]OK[/green]",
+                    "[green]OK[/green]" if event.ok else "Failed",
                 )
                 live.update(sync_table)
 
             result = actions.sync_playlist(
-                cfg, db, playlist_name, diff=d, on_event=_on_event
+                cfg,
+                db,
+                playlist_name,
+                diff=d,
+                on_event=_on_event,
+                on_conflict="replace" if replace else None,
             )
-    except actions.PlaylistConflictError as exc:
-        error(
-            f"Playlist '{exc.existing_name}' already exists on the iPod. "
-            "Choose a different playlist name."
-        )
-        db.close()
-        raise typer.Exit(1) from exc
-    except LibraryNotFoundError as exc:
-        error(str(exc))
-        db.close()
-        raise typer.Exit(1) from exc
-    except MissingTracksError as exc:
-        error(str(exc))
-        warn(f"Run `clickwheel heal {playlist_name}` to drop dead references.")
-        db.close()
-        raise typer.Exit(1) from exc
-    except InsufficientSpaceError as exc:
+    except actions.ClickwheelError as exc:
         error(str(exc))
         db.close()
         raise typer.Exit(1) from exc
 
-    success(f"Copied {len(result.copied)} tracks to iPod.")
+    if result.copied:
+        info(f"Copied {len(result.copied)} tracks to iPod.")
     if result.failed:
         warn(f"{len(result.failed)} tracks couldn't be copied:")
         groups: dict[tuple[str, str], int] = {}
@@ -1006,17 +988,16 @@ def sync(
         for (artist, album), count in sorted(groups.items()):
             dim(f"  {artist} — {album} ({count} tracks)")
 
+    if result.failed:
+        warn("The device playlist was left unchanged.")
     if result.library_updated:
         success("iPod library updated.")
-    else:
-        warn(
-            "Couldn't update the iPod's library. "
-            "Your music was copied, but the iPod may not show it."
-        )
+    elif result.copied or result.playlist_specs:
+        warn("Could not update the iPod library.")
         if typer.confirm("Retry updating the iPod library?", default=True):
-            with spinner("Retrying iPod library update..."):
-                retry_ok = actions.retry_ipod_db_write(cfg, result.copied)
-            if retry_ok:
+            with spinner("Retrying iPod library update"):
+                result.library_updated = actions.retry_ipod_db_write(cfg, result)
+            if result.library_updated:
                 success("iPod library updated on retry.")
             else:
                 error("Still couldn't update the iPod library.")
@@ -1028,6 +1009,8 @@ def sync(
         )
 
     db.close()
+    if result.failed or not result.library_updated:
+        raise typer.Exit(1)
 
 
 @app.command(name="sync-plex", rich_help_panel="Plex")
