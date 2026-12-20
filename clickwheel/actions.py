@@ -10,16 +10,21 @@ error surface (typer.Exit, McpError, etc.).
 
 from __future__ import annotations
 
+import errno
+import hashlib
+import os
 import re
 import shutil
+import sqlite3
 import time
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 
 from clickwheel.config import Config
-from clickwheel.db import Database
+from clickwheel.db import Database, UnknownPlaylistPathsError, fold_text
 from clickwheel.library import AUDIO_EXTENSIONS, scan_file
 
 # Strips trailing "feat./featuring/with X" annotations. Anchored to a
@@ -86,12 +91,32 @@ class PlaylistNotFoundError(ClickwheelError):
     """Named playlist doesn't exist."""
 
 
+class PlaylistEmptyError(PlaylistNotFoundError):
+    """The playlist exists but the requested operation requires tracks."""
+
+
+class AmbiguousTrackError(ClickwheelError):
+    """More than one recording on the device matches the requested track."""
+
+
+class UnsupportedTrackError(ClickwheelError):
+    """An explicit conversion is required before sending a track to the iPod."""
+
+
+class TransferCancelledError(ClickwheelError):
+    """The transfer was stopped before the database write began."""
+
+
 class IpodNotFoundError(ClickwheelError):
     """iPod not mounted or not detected."""
 
 
 class FfmpegNotFoundError(ClickwheelError):
     """ffmpeg is required for FLAC conversion but isn't installed."""
+
+
+class ScrobbleCacheError(ClickwheelError):
+    """Could not read or persist the Last.fm delivery state."""
 
 
 class LastfmNotConfiguredError(ClickwheelError):
@@ -315,6 +340,8 @@ class Diff:
     unchanged: list[tuple[str, str, str]] = field(default_factory=list)
     artwork_sources: list[dict] = field(default_factory=list)
     device_playlist_matches: bool = False
+    device_playlist_ids: list[int] | None = None
+    playlist_tracks: list[dict] | None = None
 
     @property
     def add_size_bytes(self) -> int:
@@ -353,6 +380,9 @@ class SyncResult:
     # device but the iPod won't see them yet. Renamed from `db_write_ok`
     # to keep user-facing copy free of the iTunesDB acronym.
     library_updated: bool = True
+    # Preserve the approved write across a retry, even if the local playlist changes.
+    playlist_specs: list[IpodPlaylistSpec] = field(default_factory=list)
+    overwrite_playlist_names: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -370,15 +400,15 @@ class RemoveResult:
     """Outcome of a remove_*_from_ipod call.
 
     `removed` is the iPod-side track records (artist/album/title/location)
-    that were dropped from the iTunesDB AND whose physical files were
-    unlinked. `not_matched` is the inputs that didn't correspond to any
-    iPod track. `bytes_freed` is the sum of file sizes for `removed`.
+    that were dropped from the iTunesDB. `bytes_freed` counts only files
+    that were successfully unlinked after the database update.
     """
 
     removed: list[dict] = field(default_factory=list)
     not_matched: list[str] = field(default_factory=list)
     bytes_freed: int = 0
     library_updated: bool = True
+    cleanup_failed: int = 0
 
 
 @dataclass
@@ -388,6 +418,7 @@ class ScrobbleSubmitResult:
     submitted: int = 0
     failed: int = 0
     remaining_pending: int = 0
+    unconfirmed: int = 0
     oldest_age_days: float | None = None
 
 
@@ -400,6 +431,7 @@ class ArtworkResult:
     art_embedded: int = 0  # track count
     years_set: int = 0  # track count
     unmatched: list[str] = field(default_factory=list)
+    lookup_failed: list[str] = field(default_factory=list)
     art_fetch_failed: list[str] = field(default_factory=list)
     write_failed: list[str] = field(default_factory=list)  # file paths
     albums_skipped_complete: int = 0  # already had art + year, no MB call
@@ -430,7 +462,9 @@ class GenreResult:
     albums_skipped_complete: int = 0  # every track already had a genre
     cache_hits: int = 0
     cache_misses: int = 0
+    lookup_failed: list[str] = field(default_factory=list)
     skipped_no_credentials: bool = False
+    write_failed: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -446,114 +480,102 @@ def scan_library(
     on_found: Callable[[int], None] | None = None,
     on_progress: Callable[[ScanProgress], None] | None = None,
 ) -> ScanResult:
-    """Walk the music library and update the index.
+    """Refresh tracks in place so a full scan preserves playlist references."""
+    from clickwheel.autoscan import _max_child_mtime
 
-    full=True clears the DB and re-scans every file. full=False (default) is
-    incremental: skip files whose mtime+size match the DB, mark vanished files
-    as missing.
-
-    Raises LibraryNotFoundError if cfg.music_dir doesn't exist.
-    """
     if not cfg.music_dir.is_dir():
         raise LibraryNotFoundError(f"Music folder not found: {cfg.music_dir}")
 
-    if full:
-        db.clear_tracks()
-
-    # Phase 1: discover audio files on disk
+    # A folder created after enumeration must trigger the next probe.
+    baseline = _max_child_mtime(cfg.music_dir)
+    db_paths = db.get_all_tracked_paths()
+    result = ScanResult()
     disk_files: list[Path] = []
-    for entry in cfg.music_dir.rglob("*"):
-        if entry.suffix.lower() in AUDIO_EXTENSIONS:
-            disk_files.append(entry)
-            if on_found is not None:
-                on_found(len(disk_files))
-    disk_files.sort()
+    missing_outputs: set[str] = set()
 
-    result = ScanResult(total=len(disk_files))
-    db_paths = db.get_all_tracked_paths() if not full else set()
+    def discovery_error(_error: OSError) -> None:
+        result.errors += 1
 
-    # Phase 2: per-file scan, comparing against DB unless full
-    for i, path in enumerate(disk_files, 1):
-        try:
-            stat = path.stat()
-        except OSError:
-            result.errors += 1
-            _emit_scan_progress(on_progress, i, result)
-            continue
+    for folder, _, files in os.walk(cfg.music_dir, onerror=discovery_error):
+        for name in files:
+            if Path(name).suffix.lower() in AUDIO_EXTENSIONS:
+                disk_files.append(Path(folder) / name)
+                if on_found:
+                    on_found(len(disk_files))
+    complete = not result.errors
+    result.total = len(disk_files)
 
-        if not full:
-            db_mtime, db_size = db.get_track_mtime(str(path))
-            if (
-                db_mtime is not None
-                and db_size is not None
-                and stat.st_mtime == db_mtime
-                and stat.st_size == db_size
-            ):
-                result.unchanged += 1
-                if str(path) not in db_paths:
-                    db.clear_missing(str(path))
+    # Roll back a cancelled full scan. Incremental scans can still checkpoint
+    # batches, but never sweep deletions until discovery has succeeded.
+    with db.conn:
+        for i, path in enumerate(sorted(disk_files), 1):
+            try:
+                stat = path.stat()
+            except OSError:
+                result.errors += 1
                 _emit_scan_progress(on_progress, i, result)
                 continue
-
-            track = scan_file(path)
-            if track:
+            key = str(path)
+            if not full and db.get_track_mtime(key) == (stat.st_mtime, stat.st_size):
+                result.unchanged += 1
+                if key not in db_paths:
+                    db.clear_missing(key)
+            elif track := scan_file(path):
                 db.upsert_track(track)
-                if str(path) in db_paths:
-                    result.updated += 1
-                else:
+                if full or key not in db_paths:
                     result.added += 1
+                else:
+                    result.updated += 1
             else:
                 result.errors += 1
-        else:
-            track = scan_file(path)
-            if track:
-                db.upsert_track(track)
-                result.added += 1
-            else:
-                result.errors += 1
+            if not full and i % 500 == 0:
+                db.commit()
+            _emit_scan_progress(on_progress, i, result)
 
-        if (result.added + result.updated) % 500 == 0:
-            db.commit()
-        _emit_scan_progress(on_progress, i, result)
+        # Only check explicitly recorded conversions. An absent file on a
+        # reachable volume is different from an unavailable output directory.
+        if full:
+            for row in db.list_transcodes():
+                out = Path(row["output_path"])
+                try:
+                    out.stat()
+                except FileNotFoundError:
+                    root = (
+                        cfg.transcode_dir
+                        if out.is_relative_to(cfg.transcode_dir)
+                        else out.parent
+                    )
+                    try:
+                        root.stat()
+                    except OSError:
+                        result.errors += 1
+                    else:
+                        if str(out) in db_paths:
+                            missing_outputs.add(str(out))
+                except OSError:
+                    result.errors += 1
+                else:
+                    if track := scan_file(out):
+                        db.upsert_track(track)
+                    else:
+                        result.errors += 1
 
-    db.commit()
+    if not complete:
+        # A partial walk cannot establish absence. Force a fresh attempt.
+        db.set_scan_meta("last_scan_completed", "0")
+        return result
 
-    # A full scan clears the whole index, including converted MP3s that live
-    # outside music_dir (clickwheel convert writes them to cfg.transcode_dir).
-    # The music_dir walk above won't rediscover them, so re-index any still-
-    # present transcode outputs from the cache — otherwise `scan --full` would
-    # silently drop converted albums from select/sync.
-    if full:
-        for row in db.list_transcodes():
-            out = Path(row["output_path"])
-            if out.exists():
-                scanned = scan_file(out)
-                if scanned:
-                    db.upsert_track(scanned)
-        db.commit()
-
-    # Phase 3: detect deleted files (incremental only)
-    if not full:
-        disk_paths = {str(p) for p in disk_files}
-        # Only sweep tracks that live under music_dir. Tracks indexed from
-        # outside it (e.g. `clickwheel convert` MP3s in cfg.transcode_dir) are
-        # owned by their producer, not scan, and must not be flagged missing.
-        missing_paths = {
-            p for p in (db_paths - disk_paths) if Path(p).is_relative_to(cfg.music_dir)
-        }
-        if missing_paths:
-            result.missing = db.mark_missing(missing_paths)
-
+    missing = {
+        p
+        for p in db_paths.difference(map(str, disk_files))
+        if Path(p).is_relative_to(cfg.music_dir)
+    }
+    missing.update(missing_outputs)
+    if missing:
+        result.missing = db.mark_missing(missing)
     db.set_scan_meta("last_scan_completed", str(time.time()))
-
-    # Write the cheap-probe baseline so future autoscan checks can skip
-    # full walks when nothing's changed at the top level.
-    from clickwheel.autoscan import _max_child_mtime
-
-    current_max = _max_child_mtime(cfg.music_dir)
-    if current_max is not None:
-        db.set_scan_meta("last_probe_max_child_mtime", str(current_max))
-
+    if baseline is not None:
+        db.set_scan_meta("last_probe_max_child_mtime", str(baseline))
     return result
 
 
@@ -593,11 +615,13 @@ def convert_tracks(
 ) -> ConvertResult:
     """Transcode the selected FLAC sources to MP3 under cfg.transcode_dir.
 
-    Skips sources whose mtime is unchanged and whose output still exists
+    Reuses indexed outputs when source, path and bitrate still match
     (unless force=True), records each conversion in the transcodes cache, and
     indexes every produced MP3 into the tracks table so it flows through the
     normal sync pipeline. Raises FfmpegNotFoundError if ffmpeg is absent.
     """
+    from tempfile import TemporaryDirectory
+
     from clickwheel import transcode
 
     ffmpeg = transcode.find_ffmpeg()
@@ -610,6 +634,8 @@ def convert_tracks(
     sources = resolve_flac_sources(db, scopes=scopes, all_flac=all_flac)
     result = ConvertResult(output_dir=str(cfg.transcode_dir))
     total = len(sources)
+    library_root = cfg.music_dir.resolve()
+    output_root = cfg.transcode_dir.resolve()
 
     for i, track in enumerate(sources, 1):
         src = Path(track["path"])
@@ -632,48 +658,179 @@ def convert_tracks(
             )
 
         try:
-            cur_mtime = src.stat().st_mtime
-        except OSError:
-            result.failed.append({"path": str(src), "reason": "source missing on disk"})
-            if progress_callback:
-                progress_callback(i, total)
-            continue
-
-        if not force:
-            cached = db.get_transcode(str(src))
             if (
-                cached
-                and cached["source_mtime"] == cur_mtime
-                and Path(cached["output_path"]).exists()
+                output_root.is_relative_to(library_root)
+                or library_root.is_relative_to(output_root)
+                or not dest.parent.resolve().is_relative_to(output_root)
             ):
-                result.skipped.append(str(src))
-                if progress_callback:
-                    progress_callback(i, total)
-                continue
+                raise OSError(
+                    "Choose a separate transcode directory outside the music library."
+                )
+            src_stat = src.stat()
+            dest = _fit_filename(dest)
+            cached = db.get_transcode(str(src))
+            previous = dest.stat() if dest.exists() else None
+            if dest.is_symlink():
+                raise OSError(f"Refusing to replace a symlink at {dest}")
+            if previous:
+                if not cached or cached["output_path"] != str(dest):
+                    raise OSError(f"Refusing to overwrite an unrelated file at {dest}")
+                indexed = db.get_track_mtime(str(dest)) == (
+                    previous.st_mtime,
+                    previous.st_size,
+                )
+                if cached["output_mtime_ns"] is None:  # pre-upgrade cache
+                    owned = indexed
+                else:
+                    owned = (cached["output_mtime_ns"], cached["output_size"]) == (
+                        previous.st_mtime_ns,
+                        previous.st_size,
+                    )
+                if not owned:
+                    raise OSError(f"Converted file has been modified at {dest}")
+                if (
+                    not force
+                    and indexed
+                    and cached["source_mtime"] == src_stat.st_mtime
+                    and cached["bitrate"] == use_bitrate
+                ):
+                    result.skipped.append(str(src))
+                    continue
 
-        try:
-            transcode.transcode_to_mp3(src, dest, use_bitrate, ffmpeg)
+            # Each encoder has its own staging directory on the output volume.
+            # Check the MP3 before replacing even a known prior conversion.
+            with TemporaryDirectory(dir=dest.parent) as staging:
+                encoded = Path(staging) / dest.name
+                transcode.transcode_to_mp3(src, encoded, use_bitrate, ffmpeg)
+                scanned = scan_file(encoded)
+                if not scanned:
+                    raise OSError("Could not read the converted MP3")
+                scanned["path"] = str(dest)
+                current = src.stat()
+                if (
+                    not os.path.samestat(current, src_stat)
+                    or current.st_mtime_ns != src_stat.st_mtime_ns
+                    or current.st_size != src_stat.st_size
+                ):
+                    raise OSError("Source changed during conversion")
+                _publish_conversion(
+                    db, src, src_stat, encoded, dest, previous, scanned, use_bitrate
+                )
+                result.converted.append(str(dest))
         except transcode.TranscodeError as e:
             result.failed.append(
                 {"path": str(src), "reason": e.detail or "ffmpeg error"}
             )
+        except (OSError, sqlite3.Error) as e:
+            result.failed.append({"path": str(src), "reason": str(e)})
+        finally:
             if progress_callback:
                 progress_callback(i, total)
-            continue
-
-        scanned = scan_file(dest)
-        if scanned:
-            db.upsert_track(scanned)
-        # record_transcode commits internally, flushing the upsert above and
-        # this cache row together — so an interrupted run never leaves a
-        # transcode-cache hit whose track row was rolled back.
-        db.record_transcode(str(src), cur_mtime, str(dest), use_bitrate)
-        result.converted.append(str(dest))
-        if progress_callback:
-            progress_callback(i, total)
 
     db.commit()
     return result
+
+
+def _publish_conversion(
+    db: Database,
+    src: Path,
+    src_stat: os.stat_result,
+    encoded: Path,
+    dest: Path,
+    previous: os.stat_result | None,
+    scanned: dict,
+    bitrate: int,
+) -> None:
+    """Keep the previous MP3 recoverable until SQLite commits the new index."""
+    staged = encoded.stat()
+    backup = encoded.parent / "previous"
+    if previous:
+        try:
+            os.link(dest, backup)
+        except OSError:
+            # Some removable volumes and network shares lack hard links.
+            shutil.copy2(dest, backup)
+
+    published = False
+    try:
+        with db.conn:
+            # Hold the SQLite writer lock only for publication. Prepare both
+            # rows first so an indexing failure cannot replace a working MP3.
+            db.upsert_track(scanned)
+            db.record_transcode(
+                str(src),
+                src_stat.st_mtime,
+                str(dest),
+                bitrate,
+                output_mtime_ns=staged.st_mtime_ns,
+                output_size=staged.st_size,
+                commit=False,
+            )
+            if previous:
+                latest = dest.lstat()
+                if (
+                    not os.path.samestat(latest, previous)
+                    or latest.st_mtime_ns != previous.st_mtime_ns
+                    or latest.st_size != previous.st_size
+                ):
+                    raise OSError("Output changed during conversion")
+                os.replace(encoded, dest)
+            else:
+                # Never overwrite a file created while the encoder was running.
+                try:
+                    os.link(encoded, dest)
+                except FileExistsError:
+                    raise
+                except OSError:
+                    with dest.open("xb"):
+                        pass
+                    try:
+                        os.replace(encoded, dest)
+                    except OSError:
+                        dest.unlink(missing_ok=True)
+                        raise
+            published = True
+    except (sqlite3.Error, OSError):
+        if published and dest.exists() and os.path.samestat(dest.lstat(), staged):
+            if previous:
+                os.replace(backup, dest)
+            else:
+                dest.unlink()
+        raise
+
+
+def _fit_filename(dest: Path) -> Path:
+    """Return `dest`, or a shorter name in the same folder if the filesystem
+    rejects `dest`'s name as too long.
+
+    transcode_to_mp3 writes "<name>.part" first, so that is the name tried.
+    Some track titles (e.g. a multi-movement suite) make it longer than the
+    filesystem allows (255 bytes on Linux, 255 characters on macOS). A name
+    that is accepted is kept, so an existing conversion keeps its path. A
+    shortened name keeps the start of the name plus a hash of the full name,
+    so it stays unique and the same on every run.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    try:
+        part.touch(exist_ok=False)
+    except FileExistsError:
+        return dest
+    except OSError as e:
+        if e.errno != errno.ENAMETOOLONG:
+            raise
+    else:
+        part.unlink()
+        return dest
+    try:
+        name_max = os.pathconf(dest.parent, "PC_NAME_MAX")
+    except (AttributeError, OSError, ValueError):
+        name_max = 255
+    digest = hashlib.sha1(dest.name.encode("utf-8")).hexdigest()[:8]
+    tail = f" ~{digest}{dest.suffix}"
+    keep = name_max - len(".part") - len(tail.encode("utf-8"))
+    stem = dest.stem.encode("utf-8")[:keep].decode("utf-8", "ignore").rstrip()
+    return dest.with_name(stem + tail)
 
 
 def library_stats(db: Database) -> dict:
@@ -718,20 +875,20 @@ def library_health(cfg: Config, db: Database) -> dict:
 def search_tracks(db: Database, query: str, limit: int = 50) -> list[dict]:
     """Substring search across artist, album, and title.
 
-    Case-insensitive. Returns at most `limit` results, newest scans first.
+    Literal, Unicode case-insensitive. Returns at most `limit` results.
     """
     if not query.strip():
         return []
-    pattern = f"%{query.strip()}%"
+    pattern = fold_text(query)
     rows = db.conn.execute(
         """
         SELECT path, artist, album, title, duration_seconds, file_size, format
         FROM tracks
         WHERE missing_since IS NULL
           AND (
-            artist LIKE ? COLLATE NOCASE
-            OR album LIKE ? COLLATE NOCASE
-            OR title LIKE ? COLLATE NOCASE
+            instr(fold_text(artist), ?)
+            OR instr(fold_text(album), ?)
+            OR instr(fold_text(title), ?)
           )
         ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track_number
         LIMIT ?
@@ -797,6 +954,7 @@ def repair_albumartist(
             and artist
             and albumartist == album
             and albumartist != artist
+            and primary_artist(artist).casefold() != albumartist.casefold()
         ):
             continue
 
@@ -806,11 +964,59 @@ def repair_albumartist(
         except Exception:
             result.failed.append(str(path))
             continue
+        _refresh_tags(db, path)
         result.repaired += 1
         if on_track:
             on_track(path)
 
     return result
+
+
+def _refresh_tags(db: Database, path: Path) -> None:
+    """Keep the same track ID and refresh stat data after a tag write."""
+    if metadata := scan_file(path):
+        db.upsert_track({**metadata, "path": str(path)})
+        db.commit()
+
+
+def _check_tag_target(path: Path, metadata: dict) -> None:
+    """Avoid applying a lookup to a different recording at the same path."""
+    stat = path.stat()
+    if metadata.get("mtime") is not None and (stat.st_mtime, stat.st_size) != (
+        metadata["mtime"],
+        metadata["file_size"],
+    ):
+        raise OSError("File changed during metadata lookup")
+
+
+def _album_groups(
+    db: Database, target: Path
+) -> dict[tuple[Path, str, str], dict[Path, dict]]:
+    """Separate albums sharing a directory, even for loose singles."""
+    from clickwheel.library import find_audio_files
+
+    groups: dict[tuple[Path, str, str], dict[Path, dict]] = {}
+    # Prefer the index on scanned libraries. A standalone cleanup with no scan
+    # can still discover files. Never apply a neighbor's tags to unidentified audio.
+    indexed = db.tracks_under(target) if db.get_scan_meta("last_scan_completed") else {}
+    for path in indexed or find_audio_files(target):
+        meta = indexed.get(path)
+        if meta:
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            if (stat.st_mtime, stat.st_size) != (meta["mtime"], meta["file_size"]):
+                meta = None
+        if not meta:
+            meta = scan_file(path)
+        if not meta:
+            continue
+        artist = meta.get("album_artist") or meta.get("artist")
+        album = meta.get("album")
+        if artist and album:
+            groups.setdefault((path.parent, artist, album), {})[path] = meta
+    return groups
 
 
 def apply_cloud_artwork(
@@ -853,19 +1059,15 @@ def apply_cloud_artwork(
     unchanged, unless `refresh=True`. Adding, replacing or removing a track, a Plex
     error, or a failed file write means the folder is looked up again.
     """
-    from collections import defaultdict
     from hashlib import sha256
     from http.client import HTTPException
 
     from mutagen import MutagenError
 
     from clickwheel import artwork
-    from clickwheel.library import find_audio_files, write_album_metadata
+    from clickwheel.library import write_album_metadata
 
-    groups: dict[Path, list[Path]] = defaultdict(list)
-    for f in find_audio_files(target):
-        groups[f.parent].append(f)
-
+    groups = _album_groups(db, target)
     result = ArtworkResult()
     network_calls = 0
     plex_ctx: dict = {}  # server + music section, connected on first use
@@ -886,7 +1088,7 @@ def apply_cloud_artwork(
         return digest.hexdigest()
 
     def _plex_fallback(
-        folder: Path,
+        folder: str,
         paths: list[Path],
         path: Path,
         title: str | None,
@@ -947,19 +1149,12 @@ def apply_cloud_artwork(
                 return None, plex_year, False
         return plex_art, plex_year, True
 
-    for folder, paths in sorted(groups.items()):
-        meta = None
+    for (directory, artist, album), metadata in sorted(groups.items()):
+        paths = list(metadata)
         rep_path = paths[0]
-        for p in paths:
-            meta = scan_file(p)
-            if meta and meta.get("album"):
-                rep_path = p
-                break
-        album = (meta or {}).get("album")
-        artist = (meta or {}).get("album_artist") or (meta or {}).get("artist")
-        if not album or not artist:
-            continue
-        rep_title = (meta or {}).get("title")
+        rep_title = metadata[rep_path].get("title")
+        # One folder can hold multiple albums. Keep their Plex digests separate.
+        folder = f"{directory}\0{artist}\0{album}"
 
         result.albums_seen += 1
         if on_album:
@@ -992,14 +1187,15 @@ def apply_cloud_artwork(
             try:
                 match = artwork.lookup_release_group(artist, album)
             except artwork.ArtworkLookupError:
-                match = None
-            if match is None:
-                db.save_mb_match(artist, album, mbid=None, year=None)
-                result.unmatched.append(f"{artist} — {album}")
+                result.lookup_failed.append(f"{artist} — {album}")
             else:
-                match_mbid = match.mbid
-                match_year = match.year
-                db.save_mb_match(artist, album, mbid=match_mbid, year=match_year)
+                if match is None:
+                    db.save_mb_match(artist, album, mbid=None, year=None)
+                    result.unmatched.append(f"{artist} — {album}")
+                else:
+                    match_mbid = match.mbid
+                    match_year = match.year
+                    db.save_mb_match(artist, album, mbid=match_mbid, year=match_year)
 
         art: bytes | None = None
         if match_mbid:
@@ -1046,7 +1242,11 @@ def apply_cloud_artwork(
             # SMB share) in MutagenError, which is not an OSError, so
             # catch both: one unwritable file must not abort the pass.
             try:
-                art_done, year_done = write_album_metadata(p, art=art, year=match_year)
+                _check_tag_target(p, metadata[p])
+                year = None if metadata[p].get("year") else match_year
+                art_done, year_done = write_album_metadata(p, art=art, year=year)
+                if art_done or year_done:
+                    _refresh_tags(db, p)
             except (OSError, MutagenError):
                 result.write_failed.append(str(p))
                 continue
@@ -1101,24 +1301,17 @@ def _is_junk_genre_tag(tag: str) -> bool:
 
 
 def _write_genre_tag(path: Path, genre: str) -> bool:
-    """Embed `genre` only if the file currently lacks one. Returns True
-    if a write happened."""
+    """Return False for a preexisting genre. Propagate file failures."""
     from mutagen import File as MutagenFile
 
-    try:
-        audio = MutagenFile(str(path), easy=True)
-    except Exception:
-        return False
+    audio = MutagenFile(str(path), easy=True)
     if audio is None or audio.tags is None:
-        return False
+        raise OSError("Cannot read audio tags")
     existing = audio.tags.get("genre")
     if existing and str(existing[0]).strip():
         return False
-    try:
-        audio["genre"] = genre
-        audio.save()
-    except Exception:
-        return False
+    audio["genre"] = genre
+    audio.save()
     return True
 
 
@@ -1156,35 +1349,16 @@ def apply_cloud_genres(
         result.skipped_no_credentials = True
         return result
 
-    from collections import defaultdict
-
     import pylast
 
-    from clickwheel.library import find_audio_files
-
     network = pylast.LastFMNetwork(api_key=api_key)
-
-    groups: dict[Path, list[Path]] = defaultdict(list)
-    for f in find_audio_files(target):
-        groups[f.parent].append(f)
-
     network_calls = 0
-    for _folder, paths in sorted(groups.items()):
-        meta = None
-        for p in paths:
-            meta = scan_file(p)
-            if meta and meta.get("album"):
-                break
-        album = (meta or {}).get("album")
-        artist = (meta or {}).get("album_artist") or (meta or {}).get("artist")
-        if not album or not artist:
-            continue
-
+    for (_, artist, album), metadata in sorted(_album_groups(db, target).items()):
         result.albums_seen += 1
         if on_album:
             on_album(f"{artist} — {album}")
 
-        if db.album_genres_complete([str(p) for p in paths]):
+        if db.album_genres_complete([str(p) for p in metadata]):
             result.albums_skipped_complete += 1
             continue
 
@@ -1208,7 +1382,8 @@ def apply_cloud_genres(
                 # both surface here. Programming errors (KeyError,
                 # AttributeError, etc.) deliberately bubble up so a
                 # broken integration doesn't silently no-op every album.
-                top_tags = []
+                result.lookup_failed.append(f"{artist} — {album}")
+                continue
 
             genre = None
             for item in top_tags:
@@ -1224,8 +1399,15 @@ def apply_cloud_genres(
             db.save_genre_match(artist, album, genre=genre)
 
         result.albums_matched += 1
-        for p in paths:
-            if _write_genre_tag(p, genre):
+        for p, track in metadata.items():
+            try:
+                _check_tag_target(p, track)
+                written = _write_genre_tag(p, genre)
+            except Exception:
+                result.write_failed.append(str(p))
+                continue
+            if written:
+                _refresh_tags(db, p)
                 result.tracks_tagged += 1
 
     return result
@@ -1245,7 +1427,7 @@ def list_albums_by_artist(db: Database, artist: str) -> list[dict]:
     return db.get_albums_by_artist(artist)
 
 
-def list_tracks_by_album(db: Database, artist: str, album: str) -> list[dict]:
+def list_tracks_by_album(db: Database, artist: str, album: str | None) -> list[dict]:
     return db.get_tracks_by_album(artist, album)
 
 
@@ -1256,8 +1438,15 @@ def list_playlists(db: Database) -> list[dict]:
 def get_playlist(db: Database, name: str) -> list[dict]:
     """Return tracks in a playlist. Raises PlaylistNotFoundError if missing."""
     tracks = db.get_playlist(name)
-    if not tracks:
+    if not tracks and not playlist_exists(db, name):
         raise PlaylistNotFoundError(f"Playlist '{name}' not found.")
+    return tracks
+
+
+def _nonempty_playlist(db: Database, name: str) -> list[dict]:
+    tracks = get_playlist(db, name)
+    if not tracks:
+        raise PlaylistEmptyError(f"Playlist '{name}' is empty. Add tracks first.")
     return tracks
 
 
@@ -1286,7 +1475,30 @@ def playlist_exists(db: Database, name: str) -> bool:
 def save_playlist(
     db: Database, name: str, track_paths: list[str], description: str | None = None
 ) -> None:
-    db.save_playlist(name, track_paths, description)
+    update_playlist(db, name, track_paths, description)
+
+
+def _store_playlist(
+    db: Database,
+    name: str,
+    track_paths: list[str],
+    description: str | None,
+    *,
+    overwrite: bool,
+) -> tuple[int, bool]:
+    paths = list(dict.fromkeys(track_paths))
+    try:
+        replaced = db.save_playlist(name, paths, description, overwrite=overwrite)
+    except UnknownPlaylistPathsError as exc:
+        raise PathsNotFoundError(
+            f"Playlist unchanged. Unknown paths: {', '.join(exc.paths)}", exc.paths
+        ) from exc
+    if replaced is None:
+        raise PlaylistAlreadyExistsError(
+            f"Playlist '{name}' already exists. "
+            "Use update_playlist to replace its contents."
+        )
+    return len(paths), replaced
 
 
 def create_playlist(
@@ -1295,19 +1507,9 @@ def create_playlist(
     track_paths: list[str],
     description: str | None = None,
 ) -> int:
-    """Create a new playlist. Raises PlaylistAlreadyExistsError if `name`
-    is taken — callers should use `update_playlist` to overwrite.
-
-    Returns the number of tracks actually persisted (paths not in the index
-    are silently skipped by the DB layer).
-    """
-    if playlist_exists(db, name):
-        raise PlaylistAlreadyExistsError(
-            f"Playlist '{name}' already exists. "
-            "Use update_playlist to replace its contents."
-        )
-    db.save_playlist(name, track_paths, description)
-    return len(db.get_playlist(name))
+    """Create a new playlist without replacing an existing one."""
+    count, _ = _store_playlist(db, name, track_paths, description, overwrite=False)
+    return count
 
 
 def update_playlist(
@@ -1316,16 +1518,42 @@ def update_playlist(
     track_paths: list[str],
     description: str | None = None,
 ) -> tuple[int, bool]:
-    """Replace a playlist's contents (or create it if it doesn't exist).
+    """Replace or create a playlist, preserving its description when omitted."""
+    return _store_playlist(db, name, track_paths, description, overwrite=True)
 
-    `description=None` leaves any existing description untouched.
 
-    Returns (track_count, replaced) — `replaced` is True if a playlist by
-    this name already existed.
-    """
-    replaced = playlist_exists(db, name)
-    db.save_playlist(name, track_paths, description)
-    return len(db.get_playlist(name)), replaced
+@dataclass
+class PlaylistEditResult:
+    added_artists: list[tuple[str, int]]
+    removed_artists: list[tuple[str, int]]
+    added_tracks: int
+    removed_tracks: int
+
+
+def edit_playlist(
+    db: Database,
+    name: str,
+    *,
+    add: list[str],
+    remove: list[str],
+    add_track: list[str],
+    remove_track: list[str],
+    description: str,
+) -> PlaylistEditResult:
+    """Validate the entire request, then commit all changes together."""
+    with db.playlist_edit():
+        _assert_paths_indexed(db, [*add_track, *remove_track])
+        added = [(artist, db.add_artist_to_playlist(name, artist)) for artist in add]
+        removed = [
+            (artist, db.remove_artist_from_playlist(name, artist)) for artist in remove
+        ]
+        appended = db.add_tracks_to_playlist(name, add_track) if add_track else 0
+        dropped = (
+            db.remove_tracks_from_playlist(name, remove_track) if remove_track else 0
+        )
+        if description:
+            set_playlist_description(db, name, description)
+        return PlaylistEditResult(added, removed, appended, dropped)
 
 
 def set_playlist_description(db: Database, name: str, description: str) -> None:
@@ -1363,12 +1591,12 @@ def heal_playlist(db: Database, name: str) -> dict:
 
     Raises PlaylistNotFoundError if the playlist doesn't exist.
     """
-    if not playlist_exists(db, name):
-        raise PlaylistNotFoundError(f"Playlist '{name}' not found.")
-
-    dropped_tracks = db.get_missing_tracks_in_playlist(name)
-    dropped = db.remove_missing_tracks_from_playlist(name)
-    remaining = len(db.get_playlist(name))
+    with db.playlist_edit():
+        if not playlist_exists(db, name):
+            raise PlaylistNotFoundError(f"Playlist '{name}' not found.")
+        dropped_tracks = db.get_missing_tracks_in_playlist(name)
+        dropped = db.remove_missing_tracks_from_playlist(name)
+        remaining = len(db.get_playlist(name))
     return {
         "dropped": dropped,
         "remaining": remaining,
@@ -1452,15 +1680,15 @@ def collect_tracks_for_artist(db: Database, artist: str) -> list[str]:
 
 
 def calc_size_of_paths(db: Database, paths: list[str]) -> int:
-    if not paths:
-        return 0
-    placeholders = ",".join("?" * len(paths))
-    row = db.conn.execute(
-        f"SELECT COALESCE(SUM(file_size), 0) AS total "
-        f"FROM tracks WHERE path IN ({placeholders})",
-        paths,
-    ).fetchone()
-    return row["total"] if row else 0
+    total = 0
+    for batch in db.path_batches(paths):
+        placeholders = ",".join("?" * len(batch))
+        total += db.conn.execute(
+            "SELECT COALESCE(SUM(file_size), 0) FROM tracks "
+            f"WHERE path IN ({placeholders})",
+            batch,
+        ).fetchone()[0]
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -1503,7 +1731,10 @@ def require_ipod(cfg: Config) -> dict:
         raise IpodNotFoundError(
             "No iPod found. Make sure it's plugged in and shows up in Finder."
         )
-    return read_ipod(cfg.ipod_mount)
+    try:
+        return read_ipod(cfg.ipod_mount)
+    except (OSError, ValueError) as exc:
+        raise IpodNotFoundError(f"Cannot read the iPod library. {exc}") from exc
 
 
 def read_ipod_track_list(ipod_db: dict) -> list[dict]:
@@ -1585,7 +1816,11 @@ def list_ipod_tracks(
     ipod_db = require_ipod(cfg)
     tracks = read_ipod_track_list(ipod_db)
     if artist:
-        tracks = [t for t in tracks if t.get("artist") == artist]
+        tracks = [
+            t
+            for t in tracks
+            if primary_artist(t.get("artist"), t.get("album_artist")) == artist
+        ]
     return tracks[offset : offset + limit]
 
 
@@ -1602,8 +1837,7 @@ def list_playlist_tracks(
     """
     if not playlist_exists(db, name):
         raise PlaylistNotFoundError(f"Playlist '{name}' not found.")
-    tracks = db.get_playlist(name)
-    return tracks[offset : offset + limit]
+    return db.get_playlist(name, limit=limit, offset=offset)
 
 
 # ---------------------------------------------------------------------------
@@ -1615,26 +1849,95 @@ def _track_key(track: dict) -> tuple[str, str, str]:
     return track.get("artist") or "", track.get("album") or "", track.get("title") or ""
 
 
+def _numbers(track: dict) -> tuple[int, int]:
+    return (
+        track.get("disc_number") or track.get("discNumber") or 0,
+        track.get("track_number") or track.get("trackNumber") or 0,
+    )
+
+
+def _same_numbers(left: tuple[int, int], right: tuple[int, int]) -> bool:
+    return all(not a or not b or a == b for a, b in zip(left, right, strict=True))
+
+
+class _Recordings:
+    """Match tags from either SQLite or the iPod, tolerating absent numbers."""
+
+    def __init__(self, tracks: list[dict], db: Database | None = None) -> None:
+        self.db = db
+        self.by_title: dict[tuple[str, str, str], list[dict]] = {}
+        for track in tracks:
+            self.by_title.setdefault(_track_key(track), []).append(track)
+
+    def match(self, track: dict) -> dict | None:
+        available = self.by_title.get(_track_key(track), [])
+        numbers = _numbers(track)
+        matches = [
+            candidate
+            for candidate in available
+            if _same_numbers(numbers, _numbers(candidate))
+        ]
+        if len(matches) > 1 or (matches and self._ambiguous_local(track, matches[0])):
+            raise AmbiguousTrackError(
+                f"Ambiguous iPod recording for '{track.get('title')}'. "
+                "Check the disc and track numbers before trying again."
+            )
+        return matches[0] if matches else None
+
+    def _ambiguous_local(self, track: dict, device: dict) -> bool:
+        # A single device match with missing numbers could stand for either
+        # of two distinct local recordings, even on a single-path removal.
+        local = _numbers(track)
+        remote = _numbers(device)
+        if self.db is None or not any(
+            a and not b for a, b in zip(local, remote, strict=True)
+        ):
+            return False
+        rows = self.db.conn.execute(
+            "SELECT disc_number, track_number FROM tracks WHERE artist IS ? "
+            "AND album IS ? AND title IS ? AND missing_since IS NULL "
+            "AND format IS NOT 'flac'",
+            (track.get("artist"), track.get("album"), track.get("title")),
+        )
+        for row in rows:
+            other = (row["disc_number"] or 0, row["track_number"] or 0)
+            if _same_numbers(remote, other) and not _same_numbers(local, other):
+                return True
+        return False
+
+
+def _require_playable(tracks: list[dict]) -> None:
+    if any(
+        (t.get("format") or "").casefold() == "flac"
+        or (t.get("path") or "").casefold().endswith(".flac")
+        for t in tracks
+    ):
+        raise UnsupportedTrackError(
+            "The iPod cannot play FLAC. Run `clickwheel convert` "
+            "and select the MP3 files."
+        )
+
+
 def compute_diff(cfg: Config, db: Database, playlist_name: str) -> Diff:
-    """Compare playlist membership and indexed cover availability with the iPod."""
+    """Freeze the ordered playlist used for the preview, copying and writing."""
+    from clickwheel.ipod import get_ipod_playlists
+
     ipod_db = require_ipod(cfg)
+    playlist_tracks = _nonempty_playlist(db, playlist_name)
+    _require_playable(playlist_tracks)
     ipod_tracks = read_ipod_track_list(ipod_db)
-    ipod_set = {_track_key(t) for t in ipod_tracks}
-
-    playlist_tracks = db.get_playlist(playlist_name)
-    if not playlist_tracks:
-        raise PlaylistNotFoundError(f"Playlist '{playlist_name}' not found.")
-
-    playlist_set = {_track_key(t) for t in playlist_tracks}
-    artless = {
-        _track_key(t)
-        for t in ipod_tracks
-        if t.get("dbid") and not t.get("mhiiLink") and not t.get("artworkBySongID")
-    }
+    index = _Recordings(ipod_tracks, db)
+    pairs = [(t, index.match(t)) for t in playlist_tracks]
+    matched = [found for _, found in pairs if found is not None]
+    matched_ids = {id(t) for t in matched}
+    expected = [t.get("trackID") for t in matched]
     sources = [
         t
-        for t in playlist_tracks
-        if _track_key(t) in artless
+        for t, found in pairs
+        if found
+        and found.get("dbid")
+        and not found.get("mhiiLink")
+        and not found.get("artworkBySongID")
         and t.get("path")
         and t.get("has_art")
         and not t.get("missing_since")
@@ -1651,26 +1954,31 @@ def compute_diff(cfg: Config, db: Database, playlist_name: str) -> Diff:
 
     # Library membership alone does not establish that this playlist
     # exists on the device or contains the requested tracks in order.
-    device_playlist_matches = False
-    if sources:
-        from clickwheel.ipod import get_ipod_playlists
-
-        by_id = {t["trackID"]: _track_key(t) for t in ipod_tracks if t.get("trackID")}
-        expected = [_track_key(t) for t in playlist_tracks]
-        device_playlist_matches = any(
-            p["name"] == playlist_name
-            and not p["is_smart"]
-            and [by_id.get(tid) for tid in p["item_track_ids"]] == expected
+    device_playlist_ids = next(
+        (
+            p["item_track_ids"]
             for p in get_ipod_playlists(ipod_db)
-        )
+            if p["name"] == playlist_name and not p["is_smart"]
+        ),
+        None,
+    )
+    device_playlist_matches = (
+        len(matched) == len(playlist_tracks)
+        and None not in expected
+        and device_playlist_ids == expected
+    )
 
     return Diff(
         playlist=playlist_name,
-        to_add=[t for t in playlist_tracks if _track_key(t) not in ipod_set],
-        to_remove=sorted(ipod_set - playlist_set),
-        unchanged=sorted(playlist_set & ipod_set),
+        playlist_tracks=playlist_tracks,
+        to_add=[t for t, found in pairs if found is None],
+        to_remove=sorted(
+            _track_key(t) for t in ipod_tracks if id(t) not in matched_ids
+        ),
+        unchanged=sorted(_track_key(t) for t in matched),
         artwork_sources=sources,
         device_playlist_matches=device_playlist_matches,
+        device_playlist_ids=device_playlist_ids,
     )
 
 
@@ -1685,6 +1993,48 @@ def backfill_ipod_artwork(cfg: Config, diff: Diff) -> bool:
     return write_ipod_db(cfg.ipod_mount, [], artwork_sources=diff.artwork_sources)
 
 
+def _check_cancelled(cancelled: Event | None) -> None:
+    if cancelled is not None and cancelled.is_set():
+        raise TransferCancelledError("iPod transfer cancelled.")
+
+
+def _copy_tracks(
+    cfg: Config,
+    ipod_db: dict,
+    tracks: list[dict],
+    on_event: Callable[[SyncEvent], None] | None,
+    cancelled: Event | None,
+) -> tuple[list[tuple[dict, str]], list[dict]]:
+    from clickwheel.ipod.sync import copy_tracks_to_ipod, discard_uncommitted_copies
+
+    _require_playable(tracks)
+    _check_cancelled(cancelled)
+    if not tracks:
+        return [], []
+    size = sum(t.get("file_size") or 0 for t in tracks)
+    free = shutil.disk_usage(str(cfg.ipod_mount)).free
+    if size > free:
+        raise InsufficientSpaceError(
+            f"Not enough space on iPod. Need {size} bytes but only {free} free."
+        )
+
+    def progress(current: int, total: int, ok: bool = True) -> bool:
+        if cancelled and cancelled.is_set():
+            return False
+        if on_event and 1 <= current <= len(tracks):
+            on_event(SyncEvent(current, total, tracks[current - 1], ok))
+        return not (cancelled and cancelled.is_set())
+
+    created_paths: list[str] = []
+    copied, failed = copy_tracks_to_ipod(
+        tracks, cfg.ipod_mount, progress, ipod_db=ipod_db, created_paths=created_paths
+    )
+    if cancelled and cancelled.is_set():
+        discard_uncommitted_copies(cfg.ipod_mount, created_paths)
+        raise TransferCancelledError("iPod transfer cancelled.")
+    return copied, failed
+
+
 def sync_playlist(
     cfg: Config,
     db: Database,
@@ -1694,6 +2044,7 @@ def sync_playlist(
     on_event: Callable[[SyncEvent], None] | None = None,
     on_conflict: str | None = None,
     target_name: str | None = None,
+    cancelled: Event | None = None,
 ) -> SyncResult:
     """Copy a playlist to the iPod and create/update the matching
     iPod-side playlist under Music → Playlists on the device.
@@ -1728,26 +2079,30 @@ def sync_playlist(
     InsufficientSpaceError, PlaylistConflictError.
     """
     from clickwheel.ipod import get_ipod_playlists
-    from clickwheel.ipod.sync import copy_tracks_to_ipod, write_ipod_db
 
     ensure_library_available(cfg)
 
     if diff is None:
         diff = compute_diff(cfg, db, playlist_name)
 
-    missing = db.get_missing_tracks_in_playlist(playlist_name)
-    if missing:
-        to_add_paths = {t["path"] for t in diff.to_add}
-        blocking = [t for t in missing if t["path"] in to_add_paths]
-        if blocking:
-            raise MissingTracksError(
-                f"{len(blocking)} track(s) in '{playlist_name}' reference "
-                "files that no longer exist on disk. Run `clickwheel heal "
-                f"{playlist_name}` (or the heal_playlist MCP tool) to drop "
-                "the dead references, then re-add via `clickwheel edit "
-                "--add` or `add_artist_to_playlist`.",
-                blocking,
-            )
+    if diff.playlist != playlist_name:
+        raise ClickwheelError("The preview belongs to a different playlist.")
+    playlist_tracks = diff.playlist_tracks
+    if playlist_tracks is None:
+        playlist_tracks = db.get_playlist(playlist_name)
+    _require_playable(playlist_tracks)
+    paths = {t["path"] for t in diff.to_add}
+    blocking = [
+        t for t in playlist_tracks if t["path"] in paths and t.get("missing_since")
+    ]
+    if blocking:
+        raise MissingTracksError(
+            f"{len(blocking)} track(s) in '{playlist_name}' reference files "
+            f"that no longer exist on disk. Run `clickwheel heal {playlist_name}` "
+            "or use heal_playlist to drop the dead references.",
+            blocking,
+        )
+    _check_cancelled(cancelled)
 
     # Determine the target iPod playlist name and check for conflict
     # before touching anything destructive.
@@ -1771,7 +2126,14 @@ def sync_playlist(
         ipod_playlist_name = playlist_name
 
     conflicting = existing_by_name.get(ipod_playlist_name)
-    if conflicting and on_conflict not in {"merge", "replace", "rename"}:
+    if conflicting and (
+        on_conflict not in {"merge", "replace", "rename"}
+        or conflicting.get("is_smart")
+        or (
+            diff.playlist_tracks is not None
+            and conflicting.get("item_track_ids") != diff.device_playlist_ids
+        )
+    ):
         raise PlaylistConflictError(
             f"An iPod playlist named '{ipod_playlist_name}' already "
             f"exists with {conflicting['track_count']} track(s). Re-call "
@@ -1781,29 +2143,6 @@ def sync_playlist(
             existing_track_count=conflicting["track_count"],
         )
 
-    to_add = diff.to_add
-    add_size = diff.add_size_bytes
-
-    ipod_stat = shutil.disk_usage(str(cfg.ipod_mount))
-    if add_size > ipod_stat.free:
-        raise InsufficientSpaceError(
-            f"Not enough space on iPod. "
-            f"Need {add_size} bytes but only {ipod_stat.free} free."
-        )
-
-    total_count = len(to_add)
-
-    def _on_progress(current: int, total: int) -> None:
-        if on_event is None or current < 1 or current > total_count:
-            return
-        track = to_add[current - 1]
-        on_event(SyncEvent(current=current, total=total_count, track=track, ok=True))
-
-    copied, failed = copy_tracks_to_ipod(to_add, cfg.ipod_mount, _on_progress)
-
-    # Build the playlist spec for write_ipod_db. The full playlist (not
-    # just to_add) is what we want as the iPod-side playlist contents.
-    playlist_tracks = db.get_playlist(playlist_name)
     spec = IpodPlaylistSpec(name=ipod_playlist_name, tracks=playlist_tracks)
 
     # For merge: union with existing iPod tracks (preserve order, append
@@ -1816,39 +2155,42 @@ def sync_playlist(
         track_id_to_record = {t.get("trackID"): t for t in existing_tracks}
         # Keep the device order, but use the local record (including its
         # source path) for overlapping tracks so they can receive artwork.
-        local: dict[tuple[str, str, str], dict] = {}
+        index = _Recordings(existing_tracks, db)
+        local: dict[tuple, dict] = {}
         for record in playlist_tracks:
-            key = _track_key(record)
+            match = index.match(record)
+            key = (_track_key(record), _numbers(match or record))
             if key not in local or (
                 record.get("has_art") and not record.get("missing_since")
             ):
                 local[key] = record
-        seen: set[tuple[str, str, str]] = set()
+        seen: set[tuple] = set()
         merged: list[dict] = []
         for tid in conflicting["item_track_ids"]:
             existing = track_id_to_record.get(tid)
             if not existing:
-                continue
-            triple = _track_key(existing)
-            if triple not in seen:
-                seen.add(triple)
-                merged.append(local.get(triple, existing))
+                raise ClickwheelError(
+                    "Could not read every track in the iPod playlist."
+                )
+            key = (_track_key(existing), _numbers(existing))
+            if key not in seen:
+                seen.add(key)
+                merged.append(local.get(key, existing))
         merged.extend(t for key, t in local.items() if key not in seen)
         spec = IpodPlaylistSpec(name=ipod_playlist_name, tracks=merged)
 
-    db_ok = write_ipod_db(
-        cfg.ipod_mount,
-        copied,
-        playlist_specs=[spec],
-        overwrite_playlist_names=overwrite_names,
-    )
-
-    return SyncResult(
+    copied, failed = _copy_tracks(cfg, ipod_db, diff.to_add, on_event, cancelled)
+    # Never replace a named playlist with a partial copy. Successfully
+    # copied tracks can still be added to the device library.
+    result = SyncResult(
         copied=copied,
         failed=failed,
         kept_in_place_count=len(diff.to_remove),
-        library_updated=db_ok,
+        playlist_specs=[] if failed else [spec],
+        overwrite_playlist_names=set() if failed else overwrite_names,
     )
+    result.library_updated = retry_ipod_db_write(cfg, result)
+    return result
 
 
 def add_tracks_to_ipod(
@@ -1857,6 +2199,7 @@ def add_tracks_to_ipod(
     paths: list[str],
     *,
     on_event: Callable[[SyncEvent], None] | None = None,
+    cancelled: Event | None = None,
 ) -> SyncResult:
     """Push specific tracks to the iPod's library without creating a playlist.
 
@@ -1884,10 +2227,10 @@ def add_tracks_to_ipod(
         New tracks won't fit.
     """
     from clickwheel.ipod import get_ipod_tracks
-    from clickwheel.ipod.sync import copy_tracks_to_ipod, write_ipod_db
 
     ensure_library_available(cfg)
 
+    paths = list(dict.fromkeys(paths))
     # Resolve paths → full track records via the library DB.
     tracks: list[dict] = []
     unknown: list[str] = []
@@ -1918,73 +2261,63 @@ def add_tracks_to_ipod(
             missing,
         )
 
-    # Diff against the iPod so we don't re-copy tracks that are already there.
+    _require_playable(tracks)
+    _check_cancelled(cancelled)
     ipod_db = require_ipod(cfg)
-    ipod_tracks = get_ipod_tracks(ipod_db)
-    ipod_set = {
-        (t.get("artist") or "", t.get("album") or "", t.get("title") or "")
-        for t in ipod_tracks
-    }
-    to_add = [
-        t
-        for t in tracks
-        if (t["artist"] or "", t["album"] or "", t["title"] or "") not in ipod_set
-    ]
-
-    add_size = sum(t.get("file_size") or 0 for t in to_add)
-    ipod_stat = shutil.disk_usage(str(cfg.ipod_mount))
-    if add_size > ipod_stat.free:
-        raise InsufficientSpaceError(
-            f"Not enough space on iPod. "
-            f"Need {add_size} bytes but only {ipod_stat.free} free."
-        )
-
-    total_count = len(to_add)
-
-    def _on_progress(current: int, total: int) -> None:
-        if on_event is None or current < 1 or current > total_count:
-            return
-        track = to_add[current - 1]
-        on_event(SyncEvent(current=current, total=total_count, track=track, ok=True))
-
-    copied, failed = copy_tracks_to_ipod(to_add, cfg.ipod_mount, _on_progress)
-    db_ok = write_ipod_db(cfg.ipod_mount, copied)
-
-    # kept_in_place_count: how many requested tracks were already there.
-    already_present = len(tracks) - len(to_add)
-    return SyncResult(
+    index = _Recordings(get_ipod_tracks(ipod_db), db)
+    to_add = [t for t in tracks if index.match(t) is None]
+    copied, failed = _copy_tracks(cfg, ipod_db, to_add, on_event, cancelled)
+    result = SyncResult(
         copied=copied,
         failed=failed,
-        kept_in_place_count=already_present,
-        library_updated=db_ok,
+        kept_in_place_count=len(tracks) - len(to_add),
     )
+    result.library_updated = retry_ipod_db_write(cfg, result)
+    return result
 
 
-def _match_ipod_tracks_by_triples(
-    ipod_tracks: list[dict],
-    triples: list[tuple[str, str, str]],
-) -> tuple[list[dict], list[tuple[str, str, str]]]:
-    """Return (matched_ipod_tracks, unmatched_triples).
+def _remove_recordings(
+    cfg: Config,
+    matched: list[dict],
+    not_matched: list[str],
+    on_event: Callable[[RemoveEvent], None] | None,
+    cancelled: Event | None,
+) -> RemoveResult:
+    from clickwheel.ipod.sync import unlink_ipod_track_files, write_ipod_db
 
-    Matches by (artist, album, title) — the same identity key sync uses.
-    """
-    by_triple: dict[tuple[str, str, str], dict] = {}
-    for t in ipod_tracks:
-        key = (
-            (t.get("artist") or ""),
-            (t.get("album") or ""),
-            (t.get("title") or ""),
-        )
-        by_triple[key] = t
-    matched: list[dict] = []
-    unmatched: list[tuple[str, str, str]] = []
-    for triple in triples:
-        rec = by_triple.get(triple)
-        if rec is None:
-            unmatched.append(triple)
-        else:
-            matched.append(rec)
-    return matched, unmatched
+    by_location: dict[str, dict] = {}
+    for t in matched:
+        if not t.get("location"):
+            raise ClickwheelError(
+                "Cannot remove an iPod track without a file location."
+            )
+        by_location[t["location"]] = t
+    result = RemoveResult(not_matched=not_matched)
+    _check_cancelled(cancelled)
+    if not by_location:
+        return result
+    result.library_updated = write_ipod_db(
+        cfg.ipod_mount, copied_tracks=[], remove_track_locations=set(by_location)
+    )
+    for i, (location, t) in enumerate(by_location.items(), 1):
+        unlinked = False
+        if result.library_updated:
+            unlinked = bool(unlink_ipod_track_files(cfg.ipod_mount, [location]))
+            if unlinked:
+                result.bytes_freed += t.get("size") or 0
+            else:
+                result.cleanup_failed += 1
+            result.removed.append(
+                {
+                    "artist": t.get("artist"),
+                    "album": t.get("album"),
+                    "title": t.get("title"),
+                    "size_bytes": t.get("size") or 0,
+                }
+            )
+        if on_event:
+            on_event(RemoveEvent(i, len(by_location), t, unlinked))
+    return result
 
 
 def remove_tracks_from_ipod(
@@ -1993,6 +2326,7 @@ def remove_tracks_from_ipod(
     paths: list[str],
     *,
     on_event: Callable[[RemoveEvent], None] | None = None,
+    cancelled: Event | None = None,
 ) -> RemoveResult:
     """Remove specific tracks from the iPod's library.
 
@@ -2017,7 +2351,6 @@ def remove_tracks_from_ipod(
     device, the file just lingers as orphan bytes — won't crash).
     """
     from clickwheel.ipod import get_ipod_tracks
-    from clickwheel.ipod.sync import unlink_ipod_track_files, write_ipod_db
 
     if not cfg.music_dir.is_dir():
         raise LibraryNotFoundError(
@@ -2025,65 +2358,21 @@ def remove_tracks_from_ipod(
             "Mount the share before removing tracks."
         )
 
-    # Resolve clickwheel paths → (artist, album, title) triples via the
-    # library DB. We don't error on unknown paths here — they're added
-    # to `not_matched` so the caller can surface them and decide.
-    triples: list[tuple[str, str, str]] = []
+    index = _Recordings(get_ipod_tracks(require_ipod(cfg)), db)
+    matched: list[dict] = []
     not_matched: list[str] = []
-    for path in paths:
+    for path in dict.fromkeys(paths):
         row = db.conn.execute(
-            "SELECT artist, album, title FROM tracks WHERE path = ?", (path,)
+            "SELECT artist, album, title, disc_number, track_number FROM tracks "
+            "WHERE path = ?",
+            (path,),
         ).fetchone()
-        if row is None:
+        match = index.match(dict(row)) if row else None
+        if match is None:
             not_matched.append(path)
-            continue
-        triples.append((row["artist"] or "", row["album"] or "", row["title"] or ""))
-
-    ipod_db = require_ipod(cfg)
-    ipod_tracks = get_ipod_tracks(ipod_db)
-    matched, unmatched_triples = _match_ipod_tracks_by_triples(ipod_tracks, triples)
-    # Report triples-not-on-iPod back as path-shaped strings so the
-    # caller can list them. We don't have the original path for these
-    # (we did already resolve to triples), so format the triple instead.
-    for at, al, ti in unmatched_triples:
-        not_matched.append(f"{at} — {ti} ({al})")
-
-    total = len(matched)
-    locations: list[str] = []
-    for i, t in enumerate(matched, start=1):
-        loc = t.get("location") or ""
-        if loc:
-            locations.append(loc)
-        if on_event:
-            on_event(RemoveEvent(current=i, total=total, track=t, ok=True))
-
-    bytes_freed = sum(t.get("size") or 0 for t in matched)
-
-    # Rewrite iTunesDB without the removed tracks.
-    library_updated = write_ipod_db(
-        cfg.ipod_mount,
-        copied_tracks=[],
-        remove_track_locations=set(locations),
-    )
-
-    # Unlink the physical files. Best-effort.
-    if library_updated and locations:
-        unlink_ipod_track_files(cfg.ipod_mount, locations)
-
-    return RemoveResult(
-        removed=[
-            {
-                "artist": t.get("artist"),
-                "album": t.get("album"),
-                "title": t.get("title"),
-                "size_bytes": t.get("size") or 0,
-            }
-            for t in matched
-        ],
-        not_matched=not_matched,
-        bytes_freed=bytes_freed,
-        library_updated=library_updated,
-    )
+        else:
+            matched.append(match)
+    return _remove_recordings(cfg, matched, not_matched, on_event, cancelled)
 
 
 def remove_artist_from_ipod(
@@ -2091,6 +2380,7 @@ def remove_artist_from_ipod(
     artist: str,
     *,
     on_event: Callable[[RemoveEvent], None] | None = None,
+    cancelled: Event | None = None,
 ) -> RemoveResult:
     """Drop every iPod track whose canonical lead artist matches.
 
@@ -2105,7 +2395,6 @@ def remove_artist_from_ipod(
     Errors: IpodNotFoundError.
     """
     from clickwheel.ipod import get_ipod_tracks
-    from clickwheel.ipod.sync import unlink_ipod_track_files, write_ipod_db
 
     ipod_db = require_ipod(cfg)
     ipod_tracks = get_ipod_tracks(ipod_db)
@@ -2115,43 +2404,7 @@ def remove_artist_from_ipod(
         for t in ipod_tracks
         if primary_artist(t.get("artist"), t.get("album_artist")) == artist
     ]
-    total = len(matched)
-    if total == 0:
-        return RemoveResult(
-            removed=[], not_matched=[], bytes_freed=0, library_updated=True
-        )
-
-    locations: list[str] = []
-    for i, t in enumerate(matched, start=1):
-        loc = t.get("location") or ""
-        if loc:
-            locations.append(loc)
-        if on_event:
-            on_event(RemoveEvent(current=i, total=total, track=t, ok=True))
-
-    bytes_freed = sum(t.get("size") or 0 for t in matched)
-    library_updated = write_ipod_db(
-        cfg.ipod_mount,
-        copied_tracks=[],
-        remove_track_locations=set(locations),
-    )
-    if library_updated and locations:
-        unlink_ipod_track_files(cfg.ipod_mount, locations)
-
-    return RemoveResult(
-        removed=[
-            {
-                "artist": t.get("artist"),
-                "album": t.get("album"),
-                "title": t.get("title"),
-                "size_bytes": t.get("size") or 0,
-            }
-            for t in matched
-        ],
-        not_matched=[],
-        bytes_freed=bytes_freed,
-        library_updated=library_updated,
-    )
+    return _remove_recordings(cfg, matched, [], on_event, cancelled)
 
 
 def remove_ipod_playlist(cfg: Config, name: str) -> RemoveResult:
@@ -2191,10 +2444,20 @@ def remove_ipod_playlist(cfg: Config, name: str) -> RemoveResult:
     )
 
 
-def retry_ipod_db_write(cfg: Config, copied: list[tuple[dict, str]]) -> bool:
+def retry_ipod_db_write(cfg: Config, result: SyncResult) -> bool:
+    """Install the original copy and playlist plan without reading SQLite again."""
     from clickwheel.ipod.sync import write_ipod_db
 
-    return write_ipod_db(cfg.ipod_mount, copied)
+    if result.playlist_specs:
+        return write_ipod_db(
+            cfg.ipod_mount,
+            result.copied,
+            playlist_specs=result.playlist_specs,
+            overwrite_playlist_names=result.overwrite_playlist_names,
+        )
+    if result.copied:
+        return write_ipod_db(cfg.ipod_mount, result.copied)
+    return not result.failed
 
 
 def eject_ipod(cfg: Config) -> dict:
@@ -2226,7 +2489,19 @@ def eject_ipod(cfg: Config) -> dict:
 def read_pending_scrobbles(db: Database) -> list[dict]:
     from clickwheel.scrobble import get_pending_scrobbles
 
-    return get_pending_scrobbles(db.conn)
+    try:
+        return get_pending_scrobbles(db.conn)
+    except sqlite3.Error as exc:
+        raise ScrobbleCacheError(f"Could not read the Last.fm cache. {exc}") from exc
+
+
+def unconfirmed_scrobbles(db: Database) -> int:
+    from clickwheel.scrobble import get_unconfirmed_count
+
+    try:
+        return get_unconfirmed_count(db.conn)
+    except sqlite3.Error as exc:
+        raise ScrobbleCacheError(f"Could not read the Last.fm cache. {exc}") from exc
 
 
 def collect_ipod_plays(cfg: Config, db: Database) -> dict:
@@ -2248,7 +2523,10 @@ def collect_ipod_plays(cfg: Config, db: Database) -> dict:
         oldest = min(p.timestamp for p in plays)
         oldest_age_days = (now - oldest) / 86400
 
-    new_cached = cache_scrobbles(db.conn, plays) if plays else 0
+    try:
+        new_cached = cache_scrobbles(db.conn, plays) if plays else 0
+    except sqlite3.Error as exc:
+        raise ScrobbleCacheError(f"Could not cache iPod listens. {exc}") from exc
     return {
         "plays_found": len(plays),
         "new_cached": new_cached,
@@ -2268,7 +2546,7 @@ def submit_pending_scrobbles(
 
     Raises LastfmNotConfiguredError.
     """
-    from clickwheel.scrobble import get_pending_scrobbles, submit_scrobbles
+    from clickwheel.scrobble import submit_scrobbles
 
     if not cfg.lastfm_api_key or not cfg.lastfm_api_secret:
         raise LastfmNotConfiguredError(
@@ -2282,24 +2560,29 @@ def submit_pending_scrobbles(
         )
 
     if pending is None:
-        pending = get_pending_scrobbles(db.conn)
+        pending = read_pending_scrobbles(db)
 
-    if not pending:
-        return ScrobbleSubmitResult()
+    submitted = failed = 0
+    if pending:
+        try:
+            submitted, failed = submit_scrobbles(
+                cfg.lastfm_api_key,
+                cfg.lastfm_api_secret,
+                cfg.lastfm_username,
+                pending,
+                db.conn,
+                session_key=cfg.lastfm_session_key,
+            )
+        except sqlite3.Error as exc:
+            raise ScrobbleCacheError(
+                f"Could not update the Last.fm cache. {exc}"
+            ) from exc
 
-    submitted, failed = submit_scrobbles(
-        cfg.lastfm_api_key,
-        cfg.lastfm_api_secret,
-        cfg.lastfm_username,
-        pending,
-        db.conn,
-        session_key=cfg.lastfm_session_key,
-    )
-    remaining = len(get_pending_scrobbles(db.conn))
     return ScrobbleSubmitResult(
         submitted=submitted,
         failed=failed,
-        remaining_pending=remaining,
+        remaining_pending=len(read_pending_scrobbles(db)),
+        unconfirmed=unconfirmed_scrobbles(db),
     )
 
 
@@ -2418,7 +2701,7 @@ def sync_playlist_to_plex(
 
     _require_plex_config(cfg)
 
-    tracks = get_playlist(db, playlist_name)  # raises PlaylistNotFoundError
+    tracks = _nonempty_playlist(db, playlist_name)
 
     # Plex sync writes the import M3U onto the NAS share, so the share must be
     # mounted and live — remount it if it dropped (this is the one realistic
@@ -2431,7 +2714,12 @@ def sync_playlist_to_plex(
     except LookupError as exc:
         raise PlexSectionNotFoundError(str(exc)) from exc
 
-    m3u_local = _plex_playlist_dir(cfg) / f"{_slugify_for_filename(playlist_name)}.m3u"
+    # Keep distinct playlist names distinct even on case-insensitive shares.
+    # Bound the decomposed UTF-8 name too, since macOS may normalize it.
+    slug = unicodedata.normalize("NFD", _slugify_for_filename(playlist_name))
+    prefix = slug.encode("utf-8")[:180].decode("utf-8", errors="ignore")
+    digest = hashlib.sha256(playlist_name.encode("utf-8")).hexdigest()[:20]
+    m3u_local = _plex_playlist_dir(cfg) / f"{prefix}-{digest}.m3u"
     try:
         m3u_local = _plex.build_m3u(
             tracks,
@@ -2630,7 +2918,8 @@ def pull_playlist_from_plex(
             )
         ):
             if db.conn.execute(
-                "SELECT 1 FROM tracks WHERE path = ?", (candidate,)
+                "SELECT 1 FROM tracks WHERE path = ? AND missing_since IS NULL",
+                (candidate,),
             ).fetchone():
                 found = candidate
                 break
@@ -2642,13 +2931,15 @@ def pull_playlist_from_plex(
         matched_paths.append(found)
 
     description = getattr(target, "summary", "") or ""
-    db.save_playlist(name, matched_paths, description or None)
+    saved, already_exists = _store_playlist(
+        db, name, matched_paths, description or None, overwrite=overwrite
+    )
 
     return PlexPullResult(
         playlist_name=name,
         smart=is_smart,
         total_plex_tracks=len(plex_tracks) + skipped_no_path,
-        matched=len(matched_paths),
+        matched=saved,
         unmatched=len(unmatched),
         skipped_no_path=skipped_no_path,
         description=description,
@@ -3221,9 +3512,7 @@ def _read_track_metadata(db: Database, name: str) -> list[dict]:
     clickwheel playlist. ISRC isn't in the SQLite index yet (we don't
     re-scan to backfill old rows), so we read it from disk on demand.
     """
-    rows = db.get_playlist(name)
-    if not rows:
-        raise PlaylistNotFoundError(f"Playlist '{name}' not found.")
+    rows = _nonempty_playlist(db, name)
 
     from clickwheel import applemusic as _am
 
@@ -3327,6 +3616,8 @@ def match_playlist_to_apple_music(
             except _am.AppleMusicHTTPError as exc:
                 raise AppleMusicUnreachableError(str(exc)) from exc
 
+            if hit is None and refresh:
+                db.clear_apple_music_song(t["path"])
             if hit is not None:
                 row.song_id = hit.song_id
                 row.kind = hit.kind
@@ -3377,6 +3668,7 @@ def sync_playlist_to_apple_music(
     refresh: bool = False,
     min_confidence: float = 0.85,
     include_low_confidence: bool = False,
+    preview: AppleMusicMatchResult | None = None,
 ) -> AppleMusicPushResult:
     """Create a playlist in the user's Apple Music account from a
     clickwheel playlist.
@@ -3401,7 +3693,12 @@ def sync_playlist_to_apple_music(
             "No APPLE_MUSIC_USER_TOKEN. Run `clickwheel apple auth` first."
         )
 
-    match = match_playlist_to_apple_music(
+    if preview is not None and (
+        preview.playlist_name != name
+        or preview.storefront != cfg.apple_music_storefront
+    ):
+        raise ClickwheelError("The preview is for a different playlist or storefront.")
+    match = preview or match_playlist_to_apple_music(
         cfg, db, name, refresh=refresh, min_confidence=min_confidence
     )
 
@@ -3617,7 +3914,7 @@ def pull_playlist_from_apple_music(
 
     results: list[AppleMusicPullTrack] = []
     matched_paths: list[str] = []
-    matched = unmatched = 0
+    unmatched = 0
     for t in apple_tracks:
         path, reason, conf = _resolve_apple_track_to_local(
             db,
@@ -3640,7 +3937,6 @@ def pull_playlist_from_apple_music(
         )
         if path is not None:
             matched_paths.append(path)
-            matched += 1
             # Backfill the song_map cache so subsequent push round-trips
             # for the same track don't re-do the work.
             if reason != "cache":
@@ -3651,7 +3947,9 @@ def pull_playlist_from_apple_music(
             unmatched += 1
         results.append(row)
 
-    db.save_playlist(name, matched_paths, target.description or None)
+    matched, already_exists = _store_playlist(
+        db, name, matched_paths, target.description or None, overwrite=overwrite
+    )
 
     return AppleMusicPullResult(
         playlist_name=name,

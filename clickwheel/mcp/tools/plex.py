@@ -225,17 +225,21 @@ def list_plex_playlists() -> Annotated[CallToolResult, PlexPlaylistListResult]:
         except PlexExtraNotInstalledError as exc:
             return render(
                 f"List Plex playlists failed: {exc}",
-                {"error": "plex_extra_not_installed", "message": str(exc)},
+                {
+                    "playlists": [],
+                    "error": "plex_extra_not_installed",
+                    "message": str(exc),
+                },
             )
         except PlexNotConfiguredError as exc:
             return render(
                 f"List Plex playlists failed: {exc}",
-                {"error": "plex_not_configured", "message": str(exc)},
+                {"playlists": [], "error": "plex_not_configured", "message": str(exc)},
             )
         except PlexUnreachableError as exc:
             return render(
                 f"List Plex playlists failed: {exc}",
-                {"error": "plex_unreachable", "message": str(exc)},
+                {"playlists": [], "error": "plex_unreachable", "message": str(exc)},
             )
 
     entries = [

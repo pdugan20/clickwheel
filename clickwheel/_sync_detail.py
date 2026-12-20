@@ -49,11 +49,12 @@ def detail_for_tracks(tracks: list[dict]) -> str:
 
 def detail_for_paths(db: Database, paths: list[str]) -> str:
     """Same as `detail_for_tracks`, but looks the rows up by path."""
-    if not paths:
-        return ""
-    placeholders = ",".join("?" * len(paths))
-    rows = db.conn.execute(
-        f"SELECT album, file_size FROM tracks WHERE path IN ({placeholders})",
-        paths,
-    ).fetchall()
-    return detail_for_tracks([dict(r) for r in rows])
+    tracks: list[dict] = []
+    for batch in db.path_batches(paths):
+        placeholders = ",".join("?" * len(batch))
+        rows = db.conn.execute(
+            f"SELECT album, file_size FROM tracks WHERE path IN ({placeholders})",
+            batch,
+        )
+        tracks.extend(dict(r) for r in rows)
+    return detail_for_tracks(tracks)

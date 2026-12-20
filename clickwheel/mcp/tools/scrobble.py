@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Annotated
 
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult
 from pydantic import Field
 
 from clickwheel import actions
+from clickwheel.config import Config
+from clickwheel.db import Database
 from clickwheel.mcp._runtime import (
     MUTATION_OPEN_WORLD,
     READ_ONLY,
@@ -17,6 +22,24 @@ from clickwheel.mcp._runtime import (
     render,
 )
 from clickwheel.mcp.models import ScrobbleRecord, SubmitScrobblesResult
+
+
+@contextmanager
+def _scrobble_session() -> Iterator[tuple[Config, Database]]:
+    try:
+        with open_session() as session:
+            yield session
+    except actions.ScrobbleCacheError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def _held_message(count: int) -> str:
+    if not count:
+        return ""
+    return (
+        f" {count} unconfirmed listens. Check Last.fm history. "
+        "Clickwheel holds these listens to prevent duplicates."
+    )
 
 
 @mcp.tool(title="Get pending scrobbles", annotations=READ_ONLY)
@@ -31,19 +54,20 @@ def get_pending_scrobbles() -> Annotated[CallToolResult, list[ScrobbleRecord]]:
     After this: `submit_scrobbles` to push them, optionally with
     `dry_run=true` first to preview.
     """
-    with open_session() as (_cfg, db):
+    with _scrobble_session() as (_cfg, db):
         result = actions.read_pending_scrobbles(db)
+        held = _held_message(actions.unconfirmed_scrobbles(db))
         if not result:
             return render(
                 "No pending scrobbles. Connect the iPod and call "
-                "`submit_scrobbles` to pull recent plays.",
+                "`submit_scrobbles` to pull recent plays." + held,
                 result,
             )
         text = (
             f"{format_count(len(result), 'scrobble')} pending. "
             "Call `submit_scrobbles` to push to Last.fm."
         )
-        return render(text, result)
+        return render(text + held, result)
 
 
 @mcp.tool(title="Submit scrobbles", annotations=MUTATION_OPEN_WORLD)
@@ -78,12 +102,14 @@ def submit_scrobbles(
     failed, surface that count in plain language ("3 scrobbles couldn't
     send right now — they'll retry next time").
     """
-    with open_session() as (cfg, db):
+    with _scrobble_session() as (cfg, db):
         plays_status = actions.collect_ipod_plays(cfg, db)
 
         if dry_run:
             pending = actions.read_pending_scrobbles(db)
+            held = actions.unconfirmed_scrobbles(db)
             data = {
+                "unconfirmed": held,
                 "dry_run": True,
                 "plays_found_on_ipod": plays_status["plays_found"],
                 "newly_cached": plays_status["new_cached"],
@@ -95,11 +121,17 @@ def submit_scrobbles(
                 f"{plays_status['new_cached']} newly cached from iPod. "
                 "Re-run without dry_run to actually send."
             )
-            return render(text, data)
+            return render(text + _held_message(held), data)
 
         result = actions.submit_pending_scrobbles(cfg, db)
 
-        if result.submitted > 0 and result.failed == 0:
+        if result.unconfirmed:
+            text = (
+                f"Sent {result.submitted}, {result.failed} failed. "
+                f"{result.remaining_pending} still pending."
+                + _held_message(result.unconfirmed)
+            )
+        elif result.submitted > 0 and result.failed == 0:
             text = (
                 f"Submitted {format_count(result.submitted, 'scrobble')} "
                 "to Last.fm. Offer to eject the iPod when the user is "
@@ -114,6 +146,7 @@ def submit_scrobbles(
             )
 
         data = {
+            "unconfirmed": result.unconfirmed,
             "submitted": result.submitted,
             "failed": result.failed,
             "remaining_pending": result.remaining_pending,

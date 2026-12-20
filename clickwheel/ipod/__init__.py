@@ -112,7 +112,7 @@ def get_ipod_tracks(db: dict) -> list[dict]:
     return tracks
 
 
-def get_ipod_playlists(db: dict) -> list[dict]:
+def get_ipod_playlists(db: dict, *, for_write: bool = False) -> list[dict]:
     """Extract user-visible playlists from a parsed iTunesDB.
 
     Returns playlists from both the regular `mhlp` list AND the smart-
@@ -123,11 +123,14 @@ def get_ipod_playlists(db: dict) -> list[dict]:
     Each dict carries: name, track_count, is_smart, item_track_ids
     (list of 32-bit MHIP trackIDs — caller can map to dbids via the
     track list if they need stable cross-write IDs).
+
+    The writer also needs the original settings and dataset 5 browse
+    categories. Keep these out of user-facing lists.
     """
     result: list[dict] = []
-    for key, is_smart in (("mhlp", False), ("mhlp_smart", True)):
+    for key, dataset5 in (("mhlp", False), ("mhlp_smart", True)):
         for raw in db.get(key, []) or []:
-            if raw.get("isMaster"):
+            if raw.get("isMaster") and not (dataset5 and for_write):
                 continue
             items = raw.get("items") or []
             # MHOD-100 positions carry playback order. Older lists may omit
@@ -138,7 +141,9 @@ def get_ipod_playlists(db: dict) -> list[dict]:
                 {
                     "name": raw.get("Title") or "",
                     "track_count": raw.get("trackCount") or len(items),
-                    "is_smart": is_smart,
+                    "is_smart": bool(dataset5 or raw.get("isSmartPlaylist")
+                                     or "smartPlaylistData" in raw
+                                     or "smartPlaylistRules" in raw),
                     "item_track_ids": [
                         item.get("trackID")
                         for item in items
@@ -146,6 +151,8 @@ def get_ipod_playlists(db: dict) -> list[dict]:
                     ],
                 }
             )
+            if for_write:
+                result[-1].update(source=raw, dataset5=dataset5)
     return result
 
 

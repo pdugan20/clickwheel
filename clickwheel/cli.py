@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import typer
@@ -19,11 +20,8 @@ from clickwheel.actions import (
     AppleMusicUnreachableError,
     EjectFailedError,
     FfmpegNotFoundError,
-    InsufficientSpaceError,
     IpodNotFoundError,
-    LastfmNotConfiguredError,
     LibraryNotFoundError,
-    MissingTracksError,
     PlaylistAlreadyExistsError,
     PlaylistNotFoundError,
     PlexExtraNotInstalledError,
@@ -37,7 +35,7 @@ from clickwheel.actions import (
     SyncEvent,
 )
 from clickwheel.autoscan import maybe_auto_scan
-from clickwheel.config import load_config
+from clickwheel.config import Config, load_config
 from clickwheel.db import Database
 from clickwheel.output import (
     confirm,
@@ -149,8 +147,11 @@ def scan(
     db.close()
 
     info("")
-    _print_scan_delta(result, full)
+    if not result.errors:
+        _print_scan_delta(result, full)
     _print_stats(stats, formats, result.errors)
+    if result.errors:
+        raise typer.Exit(1)
     dim("Run `clickwheel select` to pick music for your iPod.")
 
 
@@ -367,15 +368,18 @@ def convert(
         db.close()
         raise typer.Exit(1) from exc
 
-    success(
+    (warn if result.failed else success)(
         f"Converted {len(result.converted)}, "
         f"skipped {len(result.skipped)} (already current), "
         f"failed {len(result.failed)}."
     )
     for f in result.failed:
         warn(f"  ✗ {f['path']}: {f['reason']}")
-    dim("Add them to the iPod with `clickwheel select` or `clickwheel sync`.")
+    if result.converted or result.skipped:
+        dim("Add them to the iPod with `clickwheel select` or `clickwheel sync`.")
     db.close()
+    if result.failed:
+        raise typer.Exit(1)
 
 
 @app.command(rich_help_panel="Playlists")
@@ -560,61 +564,55 @@ def edit(
     if add or remove or add_track or remove_track or description:
         capacity = cfg.ipod_capacity_bytes
 
-        for artist in add:
-            added = actions.add_artist_to_playlist(db, playlist_name, artist)
+        try:
+            edits = actions.edit_playlist(
+                db,
+                playlist_name,
+                add=add,
+                remove=remove,
+                add_track=add_track,
+                remove_track=remove_track,
+                description=description,
+            )
+        except actions.PathsNotFoundError as exc:
+            error(str(exc))
+            for path in exc.unknown_paths:
+                warn(f"  {path}")
+            db.close()
+            raise typer.Exit(1) from None
+        except (actions.PlaylistNotFoundError, sqlite3.Error) as exc:
+            error(f"Playlist unchanged. {exc}")
+            db.close()
+            raise typer.Exit(1) from None
+
+        for artist, added in edits.added_artists:
             if added:
                 confirm(f"+ {artist}: {added} tracks added")
             else:
                 warn(f"No tracks found for '{artist}' (or already in playlist)")
 
-        for artist in remove:
-            removed = actions.remove_artist_from_playlist(db, playlist_name, artist)
+        for artist, removed in edits.removed_artists:
             if removed:
                 info(f"- {artist}: {removed} tracks removed")
             else:
                 warn(f"'{artist}' not in playlist.")
 
         if add_track:
-            try:
-                added = actions.add_tracks_to_playlist(db, playlist_name, add_track)
-            except actions.PathsNotFoundError as exc:
-                error(str(exc))
-                for p in exc.unknown_paths:
-                    warn(f"  {p}")
-                db.close()
-                raise typer.Exit(1) from None
+            added = edits.added_tracks
             if added:
                 confirm(f"+ {added} track(s) added")
             else:
                 warn("No tracks added (already in playlist, FLAC, or missing).")
 
         if remove_track:
-            try:
-                removed = actions.remove_tracks_from_playlist(
-                    db, playlist_name, remove_track
-                )
-            except actions.PathsNotFoundError as exc:
-                error(str(exc))
-                for p in exc.unknown_paths:
-                    warn(f"  {p}")
-                db.close()
-                raise typer.Exit(1) from None
+            removed = edits.removed_tracks
             if removed:
                 info(f"- {removed} track(s) removed")
             else:
                 warn("No matching tracks were in the playlist.")
 
         if description:
-            try:
-                actions.set_playlist_description(db, playlist_name, description)
-                confirm(f'Description set for "{playlist_name}"')
-            except actions.PlaylistNotFoundError:
-                error(
-                    f"Playlist '{playlist_name}' not found. Add artists "
-                    "first, or run `clickwheel select` to create it."
-                )
-                db.close()
-                raise typer.Exit(1) from None
+            confirm(f'Description set for "{playlist_name}"')
 
         final_size = actions.get_playlist_size(db, playlist_name)
         tracks = db.get_playlist(playlist_name)
@@ -633,7 +631,7 @@ def edit(
     import questionary
 
     existing = db.get_playlist(playlist_name)
-    if not existing:
+    if not existing and not actions.playlist_exists(db, playlist_name):
         error(
             f"Playlist '{playlist_name}' not found. "
             "Run `clickwheel select` to create one, "
@@ -826,14 +824,14 @@ def diff(
 
     try:
         d = actions.compute_diff(cfg, db, playlist_name)
-    except (PlaylistNotFoundError, IpodNotFoundError) as exc:
+    except actions.ClickwheelError as exc:
         error(str(exc))
         db.close()
         raise typer.Exit(1) from exc
 
     summary = (
         f"{len(d.to_add)} to add, "
-        f"{len(d.to_remove)} to remove, "
+        f"{len(d.to_remove)} kept outside this playlist, "
         f"{len(d.unchanged)} already on iPod"
     )
     print_panel(summary, title=f"Diff: {playlist_name}", style="cyan")
@@ -850,7 +848,7 @@ def diff(
 
     if d.to_remove:
         info("")
-        rm_table = table(title="[red]- To Remove[/red]")
+        rm_table = table(title="Kept on iPod")
         rm_table.add_column("Artist")
         rm_table.add_column("Album")
         rm_table.add_column("Title")
@@ -860,7 +858,10 @@ def diff(
 
     if d.artwork_sources:
         info(f"Missing artwork on {len(d.artwork_sources)} tracks with local covers.")
-    elif not d.to_add and not d.to_remove:
+    if not d.device_playlist_matches:
+        verb = "Replace" if d.device_playlist_ids is not None else "Create"
+        info(f"{verb} playlist '{playlist_name}' on the iPod.")
+    elif not d.artwork_sources:
         confirm("Your iPod matches this playlist.")
 
     db.close()
@@ -885,33 +886,21 @@ def sync(
 
     try:
         d = actions.compute_diff(cfg, db, playlist_name)
-    except (PlaylistNotFoundError, IpodNotFoundError) as exc:
+    except actions.ClickwheelError as exc:
         error(str(exc))
         db.close()
         raise typer.Exit(1) from exc
 
-    # Pre-flight: any tracks in the playlist that are flagged missing on
-    # disk? Bail with a clear pointer at `clickwheel heal` so the user
-    # doesn't sit through per-file timeouts.
-    missing_in_playlist = db.get_missing_tracks_in_playlist(playlist_name)
-    if missing_in_playlist:
-        to_add_keys = {
-            (t["artist"] or "", t["album"] or "", t["title"] or "") for t in d.to_add
-        }
-        blocking = [
-            t
-            for t in missing_in_playlist
-            if (t["artist"] or "", t["album"] or "", t["title"] or "") in to_add_keys
-        ]
-        if blocking:
-            error(
-                f"{len(blocking)} track(s) in '{playlist_name}' reference "
-                "files that no longer exist on disk."
-            )
-            warn(f"Run `clickwheel heal {playlist_name}` to drop the dead refs, ")
-            warn("then re-add the artist with `clickwheel edit --add`.")
-            db.close()
-            raise typer.Exit(1)
+    # Use the approved rows, including the missing flags read in that snapshot.
+    blocking = [t for t in d.to_add if t.get("missing_since")]
+    if blocking:
+        error(
+            f"{len(blocking)} track(s) in '{playlist_name}' reference "
+            "files that no longer exist on disk."
+        )
+        warn(f"Run `clickwheel heal {playlist_name}` to drop the dead references.")
+        db.close()
+        raise typer.Exit(1)
 
     status(f"Syncing playlist '{playlist_name}' to iPod")
     info(
@@ -921,20 +910,23 @@ def sync(
 
     if d.artwork_sources:
         info(f"  Fill missing artwork for {len(d.artwork_sources)} tracks")
-        if not d.device_playlist_matches:
-            info(f"  Sync playlist '{playlist_name}' on the iPod")
+    replace = not d.device_playlist_matches and d.device_playlist_ids is not None
+    if not d.device_playlist_matches:
+        verb = "Replace" if replace else "Create"
+        info(f"  {verb} playlist '{playlist_name}' on the iPod")
 
     if dry_run:
         warn("Dry run — nothing was changed.")
         db.close()
         return
 
-    if not d.to_add and not d.to_remove and not d.artwork_sources:
+    if d.device_playlist_matches and not d.to_add and not d.artwork_sources:
         confirm("Your iPod is up to date.")
         db.close()
         return
 
-    if not typer.confirm("Proceed with sync?", default=True):
+    prompt = "Replace the existing iPod playlist?" if replace else "Proceed with sync?"
+    if not typer.confirm(prompt, default=not replace):
         info("Cancelled.")
         db.close()
         return
@@ -973,35 +965,25 @@ def sync(
                     event.track["artist"] or "?",
                     event.track["title"] or "?",
                     size,
-                    "[green]OK[/green]",
+                    "[green]OK[/green]" if event.ok else "Failed",
                 )
                 live.update(sync_table)
 
             result = actions.sync_playlist(
-                cfg, db, playlist_name, diff=d, on_event=_on_event
+                cfg,
+                db,
+                playlist_name,
+                diff=d,
+                on_event=_on_event,
+                on_conflict="replace" if replace else None,
             )
-    except actions.PlaylistConflictError as exc:
-        error(
-            f"Playlist '{exc.existing_name}' already exists on the iPod. "
-            "Choose a different playlist name."
-        )
-        db.close()
-        raise typer.Exit(1) from exc
-    except LibraryNotFoundError as exc:
-        error(str(exc))
-        db.close()
-        raise typer.Exit(1) from exc
-    except MissingTracksError as exc:
-        error(str(exc))
-        warn(f"Run `clickwheel heal {playlist_name}` to drop dead references.")
-        db.close()
-        raise typer.Exit(1) from exc
-    except InsufficientSpaceError as exc:
+    except actions.ClickwheelError as exc:
         error(str(exc))
         db.close()
         raise typer.Exit(1) from exc
 
-    success(f"Copied {len(result.copied)} tracks to iPod.")
+    if result.copied:
+        info(f"Copied {len(result.copied)} tracks to iPod.")
     if result.failed:
         warn(f"{len(result.failed)} tracks couldn't be copied:")
         groups: dict[tuple[str, str], int] = {}
@@ -1011,17 +993,16 @@ def sync(
         for (artist, album), count in sorted(groups.items()):
             dim(f"  {artist} — {album} ({count} tracks)")
 
+    if result.failed:
+        warn("The device playlist was left unchanged.")
     if result.library_updated:
         success("iPod library updated.")
-    else:
-        warn(
-            "Couldn't update the iPod's library. "
-            "Your music was copied, but the iPod may not show it."
-        )
+    elif result.copied or result.playlist_specs:
+        warn("Could not update the iPod library.")
         if typer.confirm("Retry updating the iPod library?", default=True):
-            with spinner("Retrying iPod library update..."):
-                retry_ok = actions.retry_ipod_db_write(cfg, result.copied)
-            if retry_ok:
+            with spinner("Retrying iPod library update"):
+                result.library_updated = actions.retry_ipod_db_write(cfg, result)
+            if result.library_updated:
                 success("iPod library updated on retry.")
             else:
                 error("Still couldn't update the iPod library.")
@@ -1033,6 +1014,8 @@ def sync(
         )
 
     db.close()
+    if result.failed or not result.library_updated:
+        raise typer.Exit(1)
 
 
 @app.command(name="sync-plex", rich_help_panel="Plex")
@@ -1070,11 +1053,11 @@ def sync_plex(
     else:
         targets = [playlist_name]
 
-    pushed_any = False
+    failed = False
     for target in targets:
         status(f"Pushing '{target}' to Plex")
         try:
-            with spinner(f"Uploading '{target}' to Plex..."):
+            with spinner(f"Uploading '{target}' to Plex"):
                 result = actions.sync_playlist_to_plex(cfg, db, target)
         except PlexExtraNotInstalledError as exc:
             error(str(exc))
@@ -1091,14 +1074,15 @@ def sync_plex(
             if not all_playlists:
                 db.close()
                 raise typer.Exit(1) from exc
+            failed = True
             continue
 
-        pushed_any = True
         unresolved = result.pushed - result.resolved
-        success(
+        (warn if unresolved > 0 else success)(
             f"  '{target}' -> Plex: {result.resolved}/{result.pushed} tracks resolved"
         )
         if unresolved > 0:
+            failed = True
             warn(
                 f"  {unresolved} track(s) weren't found in Plex's index. "
                 "They may not be scanned into Plex yet."
@@ -1106,7 +1090,7 @@ def sync_plex(
         dim(f"  M3U: {result.m3u_local_path}")
 
     db.close()
-    if all_playlists and not pushed_any:
+    if failed:
         raise typer.Exit(1)
 
 
@@ -1321,7 +1305,6 @@ def scrobble(
         authenticate_lastfm,
         complete_lastfm_auth,
         get_lastfm_profile,
-        get_pending_scrobbles,
     )
 
     cfg = load_config()
@@ -1364,6 +1347,7 @@ def scrobble(
             info(f"  {profile['url']}")
         else:
             error("Couldn't reach Last.fm. Check your API key and internet connection.")
+            raise typer.Exit(1)
         return
 
     if not cfg.lastfm_session_key:
@@ -1374,20 +1358,18 @@ def scrobble(
         raise typer.Exit(1)
 
     db = Database(cfg.db_path)
-
-    # Pull plays from iPod and cache new ones
-    with spinner("Checking iPod for recent listens..."):
-        try:
-            plays_status = actions.collect_ipod_plays(cfg, db)
-        except IpodNotFoundError as exc:
-            error(str(exc))
-            db.close()
-            raise typer.Exit(1) from exc
-
-    if plays_status["plays_found"] == 0:
-        warn("No new listens found on iPod.")
+    try:
+        _scrobble_plays(cfg, db, dry_run)
+    except actions.ClickwheelError as exc:
+        error(str(exc))
+        raise typer.Exit(1) from exc
+    finally:
         db.close()
-        return
+
+
+def _scrobble_plays(cfg: Config, db: Database, dry_run: bool) -> None:
+    with spinner("Checking iPod for recent listens"):
+        plays_status = actions.collect_ipod_plays(cfg, db)
 
     if (
         plays_status["oldest_age_days"] is not None
@@ -1398,13 +1380,16 @@ def scrobble(
             "Last.fm won't accept anything older than 14 days — sync soon."
         )
 
-    info(f"Found {plays_status['plays_found']} listens to submit")
-    info(f"  {plays_status['new_cached']} new, rest already submitted")
+    info(
+        f"Found {plays_status['plays_found']} listens on the iPod. "
+        f"Added {plays_status['new_cached']} to the cache."
+    )
 
-    pending = get_pending_scrobbles(db.conn)
+    pending = actions.read_pending_scrobbles(db)
+    if dry_run or not pending:
+        _check_unconfirmed(actions.unconfirmed_scrobbles(db), dry_run=dry_run)
     if not pending:
-        confirm("All listens already submitted.")
-        db.close()
+        info("No listens ready to send.")
         return
 
     if dry_run:
@@ -1419,38 +1404,39 @@ def scrobble(
             ts = datetime.fromtimestamp(s["timestamp"]).strftime("%m/%d %H:%M")
             t.add_row(ts, s["artist"], s["title"], s.get("album") or "")
         if len(pending) > 50:
-            t.add_row("...", f"+ {len(pending) - 50} more", "", "")
+            t.add_row("", f"+ {len(pending) - 50} more", "", "")
         print_table(t)
-        warn("Dry run — nothing was submitted.")
-        db.close()
+        warn("Dry run. No listens sent.")
         return
 
-    with spinner(f"Sending {len(pending)} listens to Last.fm..."):
-        try:
-            result = actions.submit_pending_scrobbles(cfg, db, pending=pending)
-        except LastfmNotConfiguredError as exc:
-            error(str(exc))
-            db.close()
-            raise typer.Exit(1) from exc
+    with spinner(f"Sending {len(pending)} listens to Last.fm"):
+        result = actions.submit_pending_scrobbles(cfg, db, pending=pending)
 
-    success(f"Sent {result.submitted} listens to Last.fm.")
+    if result.submitted:
+        success(f"Sent {result.submitted} listens to Last.fm.")
     if result.failed:
         warn(f"{result.failed} failed.")
-        remaining = get_pending_scrobbles(db.conn)
+        remaining = actions.read_pending_scrobbles(db)
         if remaining and typer.confirm("Retry failed scrobbles now?", default=True):
-            with spinner(f"Retrying {len(remaining)} scrobbles..."):
-                retry_result = actions.submit_pending_scrobbles(
-                    cfg, db, pending=remaining
-                )
-            if retry_result.submitted:
-                success(f"Sent {retry_result.submitted} more on retry.")
-            if retry_result.failed:
-                warn(
-                    f"{retry_result.failed} still failed. "
-                    "They'll be retried next time you scrobble."
-                )
+            with spinner(f"Retrying {len(remaining)} scrobbles"):
+                result = actions.submit_pending_scrobbles(cfg, db, pending=remaining)
+            if result.submitted:
+                success(f"Sent {result.submitted} more on retry.")
 
-    db.close()
+    _check_unconfirmed(result.unconfirmed)
+    if result.failed:
+        error(f"{result.failed} failed. Run `clickwheel scrobble` to retry.")
+        raise typer.Exit(1)
+
+
+def _check_unconfirmed(count: int, *, dry_run: bool = False) -> None:
+    if count:
+        warn(
+            f"{count} unconfirmed listens. Check your Last.fm history. "
+            "Clickwheel will hold these listens to prevent duplicates."
+        )
+        if not dry_run:
+            raise typer.Exit(1)
 
 
 def _print_scan_delta(result: actions.ScanResult, full: bool) -> None:
@@ -1522,7 +1508,7 @@ def _print_stats(stats: dict, formats: list[dict], scan_errors: int) -> None:
     print_table(quality)
 
     if scan_errors:
-        warn(f"{scan_errors} files couldn't be read")
+        warn(f"{scan_errors} files or folders couldn't be read. Rerun the scan.")
 
 
 def _print_artist_table(artists: list[dict]) -> None:
@@ -1639,7 +1625,7 @@ def _run_fix(
         # The repair queries the SQLite index for broken files rather
         # than walking the filesystem, so the index needs to be fresh —
         # `maybe_auto_scan` handles that.
-        status("Step 1/3: Repairing albumartist tags...")
+        status("Step 1/3  Repairing album artist tags")
         try:
             maybe_auto_scan(cfg, db)
             repair = actions.repair_albumartist(
@@ -1651,6 +1637,7 @@ def _run_fix(
                 f"  Inspected {repair.scanned} candidate(s), repaired {repair.repaired}"
             )
             if repair.failed:
+                failed += 1
                 warn(f"  Could not repair {len(repair.failed)} file(s)")
         except Exception as exc:
             warn(f"  Repair step failed: {exc}")
@@ -1664,7 +1651,7 @@ def _run_fix(
                 f"  Cleared {cleared} cached MusicBrainz match(es) and "
                 f"{cleared_plex} Plex lookup(s)."
             )
-        status("Step 2/3: Fetching album art + dates from MusicBrainz...")
+        status("Step 2/3  Fetching album art and dates from MusicBrainz")
         try:
             art = actions.apply_cloud_artwork(
                 db,
@@ -1688,12 +1675,25 @@ def _run_fix(
                     f"  Filled from Plex ({len(art.plex_filled)}): "
                     + ", ".join(art.plex_filled)
                 )
+            if (
+                art.plex_error
+                or art.plex_failed
+                or art.lookup_failed
+                or art.art_fetch_failed
+                or art.write_failed
+            ):
+                failed += 1
             if art.plex_error:
                 warn(f"  Plex fallback skipped: {art.plex_error}")
             if art.plex_failed:
                 warn(
                     f"  Plex lookup failed for {len(art.plex_failed)} album(s), "
                     "e.g. " + art.plex_failed[0]
+                )
+            if art.lookup_failed:
+                warn(
+                    f"MusicBrainz lookup failed for {len(art.lookup_failed)} album(s)."
+                    " Rerun fix to retry."
                 )
             if art.unmatched:
                 warn("  No MusicBrainz match: " + ", ".join(art.unmatched))
@@ -1715,7 +1715,7 @@ def _run_fix(
         if refresh_genres:
             cleared = db.clear_genre_cache()
             dim(f"  Cleared {cleared} cached genre match(es).")
-        status("Step 3/3: Fetching genres from Last.fm...")
+        status("Step 3/3  Fetching genres from Last.fm")
         try:
             genres = actions.apply_cloud_genres(
                 db,
@@ -1739,6 +1739,18 @@ def _run_fix(
                     f"album(s) · {genres.cache_hits} cache hit(s), "
                     f"{genres.cache_misses} Last.fm lookup(s)"
                 )
+                if genres.lookup_failed:
+                    warn(
+                        f"Last.fm failed for {len(genres.lookup_failed)} album(s)."
+                        " Rerun fix to retry."
+                    )
+                if genres.write_failed:
+                    warn(
+                        f"Genre writes failed for {len(genres.write_failed)} file(s), "
+                        f"including {genres.write_failed[0]}."
+                    )
+                if genres.lookup_failed or genres.write_failed:
+                    failed += 1
                 if genres.unmatched:
                     warn("  No Last.fm tags: " + ", ".join(genres.unmatched))
         except Exception as exc:
@@ -1750,7 +1762,8 @@ def _run_fix(
     if failed == 0:
         success("Metadata cleanup complete.")
     else:
-        warn(f"Metadata cleanup finished with {failed} step(s) that had issues.")
+        error(f"Metadata cleanup finished with errors in {failed} of 3 steps.")
+        raise typer.Exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -1948,17 +1961,23 @@ def apple_push_cmd(
         f"{preview.low_confidence}  unmatched={preview.unmatched}"
     )
     info(f"  pushing {will_push}/{preview.total} tracks")
+    if not will_push:
+        error("No tracks matched the selected confidence threshold.")
+        if preview.low_confidence:
+            dim("Review the low-confidence matches before using --include-low.")
+        db.close()
+        raise typer.Exit(1)
     if not yes and not typer.confirm("Proceed?", default=True):
         db.close()
         raise typer.Exit(0)
 
     try:
-        with spinner("Creating Apple Music playlist..."):
+        with spinner("Creating Apple Music playlist"):
             result = actions.sync_playlist_to_apple_music(
                 cfg,
                 db,
                 name,
-                refresh=False,  # we already ran the match above
+                preview=preview,
                 min_confidence=min_confidence,
                 include_low_confidence=include_low,
             )

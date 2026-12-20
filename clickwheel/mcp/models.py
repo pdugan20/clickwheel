@@ -693,6 +693,9 @@ class PlexPullResult(BaseModel):
 class SubmitScrobblesResult(BaseModel):
     """Result of `submit_scrobbles` — dry-run preview or a real submission."""
 
+    unconfirmed: int = Field(
+        default=0, description="Plays held to avoid duplicate submissions."
+    )
     newly_cached: int = Field(description="New plays read from the iPod and cached.")
     plays_found_on_ipod: int = Field(description="Total plays found on the iPod.")
     dry_run: bool | None = Field(

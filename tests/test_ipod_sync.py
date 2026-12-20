@@ -181,58 +181,29 @@ def test_write_ipod_db_full_replace_skips_merge(tmp_path, monkeypatch):
     assert [t.title for t in captured_calls[0]] == ["New"]
 
 
-def test_write_ipod_db_path_collision_new_wins(tmp_path, monkeypatch):
-    """If a newly-copied track has the same iPod-relative path as an
-    existing track, the new copy wins (existing entry is dropped).
+@pytest.mark.parametrize(
+    "location",
+    [":iPod_Control:Music:F00/duplicate.mp3", ":iPod_Control:Music:F00:DUPLICATE.MP3"],
+)
+def test_write_ipod_db_refuses_a_path_claimed_after_copy(
+    tmp_path, monkeypatch, location
+):
+    """A retry cannot discard a track registered by an intervening sync."""
+    monkeypatch.setattr(
+        "clickwheel.ipod.read_ipod",
+        lambda mount: {"mhlt": [{"title": "Existing", "location": location}]},
+    )
 
-    iPod track locations use a mixed format — `:iPod_Control:Music:` as
-    the prefix (colons), then `F00/filename.ext` (slash for the file
-    inside the bucket dir). track_to_trackinfo builds the same shape, so
-    location-equality dedup works.
-    """
-    captured_calls: list[list] = []
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("The existing database must be left intact")
 
-    def fake_read_ipod(mount):
-        return {
-            "mhlt": [
-                {
-                    "title": "Stale Metadata",
-                    # Real iPod format: colons up to F00, then slash.
-                    "location": ":iPod_Control:Music:F00/duplicate.mp3",
-                    "filetype": "mp3",
-                }
-            ]
-        }
-
-    def fake_write_itunesdb(ipod_path, tracks, **kwargs):
-        captured_calls.append(list(tracks))
-        return True
-
-    monkeypatch.setattr("clickwheel.ipod.read_ipod", fake_read_ipod, raising=True)
-    monkeypatch.setattr(sync_module, "write_itunesdb", fake_write_itunesdb)
-
-    new_tracks = [
-        (
-            {
-                "path": "/music/foo.mp3",
-                "title": "Fresh Metadata",
-                "format": "mp3",
-            },
-            "F00/duplicate.mp3",
-        )
-    ]
-    sync_module.write_ipod_db(tmp_path, new_tracks)
-
-    written = captured_calls[0]
-    assert len(written) == 1  # not 2 — collision deduped
-    assert written[0].title == "Fresh Metadata"
+    monkeypatch.setattr(sync_module, "write_itunesdb", unexpected_write)
+    copied = [({"title": "Pending", "format": "mp3"}, "F00/duplicate.mp3")]
+    assert not sync_module.write_ipod_db(tmp_path, copied)
 
 
-def test_write_ipod_db_continues_when_existing_unreadable(tmp_path, monkeypatch):
-    """If reading the existing iTunesDB fails (corrupt db, share unmounted
-    mid-call), still write the new tracks — degraded but doesn't crash.
-    The fail-soft is intentional: a merge failure shouldn't lose the new
-    tracks the user just copied."""
+def test_write_ipod_db_stops_when_existing_unreadable(tmp_path, monkeypatch):
+    """A failed read must never replace a library with only the new tracks."""
     captured_calls: list[list] = []
 
     def fake_read_ipod(mount):
@@ -247,8 +218,8 @@ def test_write_ipod_db_continues_when_existing_unreadable(tmp_path, monkeypatch)
 
     new_tracks = [({"path": "/x.mp3", "title": "Only", "format": "mp3"}, "F00/x.mp3")]
     ok = sync_module.write_ipod_db(tmp_path, new_tracks)
-    assert ok is True
-    assert len(captured_calls[0]) == 1
+    assert not ok
+    assert not captured_calls
 
 
 def test_write_ipod_db_no_tracks_at_all(tmp_path, monkeypatch):
@@ -693,6 +664,15 @@ def test_copy_tracks_never_overwrites_a_same_named_file(tmp_path, monkeypatch):
     assert [(music / r).read_bytes() for r in rels] == [b"A", b"B"]
 
 
+def test_copy_tracks_reserves_missing_files_listed_in_the_database(
+    tmp_path, monkeypatch
+):
+    _fake_ipod_db(monkeypatch, ["F00:0_SONG.MP3"])
+    copied, failed = sync_module.copy_tracks_to_ipod([_song(tmp_path)], tmp_path)
+    assert not failed
+    assert copied[0][1] == "F00/1_Song.mp3"
+
+
 def test_copy_tracks_keeps_same_named_files_from_one_sync(tmp_path):
     """Tracks 0 and 50 of one sync both go to F00, before the database lists
     either of them."""
@@ -707,12 +687,20 @@ def test_copy_tracks_keeps_same_named_files_from_one_sync(tmp_path):
     assert (music / copied[50][1]).read_bytes() == b"50"
 
 
-def test_copy_tracks_reuses_a_file_left_by_a_failed_database_write(tmp_path):
+def test_copy_tracks_reuses_a_file_left_by_a_failed_database_write(
+    tmp_path, monkeypatch
+):
     """The copy succeeded but the database write failed, so no database lists
     the file. Syncing again must reuse it, not leave it behind."""
     track = _song(tmp_path)
-    for _ in range(2):
-        copied, failed = sync_module.copy_tracks_to_ipod([track], tmp_path)
+    first, failed = sync_module.copy_tracks_to_ipod([track], tmp_path)
+    assert first and not failed
+
+    def unexpected_copy(*args):
+        pytest.fail("A byte-identical retry must not rewrite the previous file")
+
+    monkeypatch.setattr(sync_module.shutil, "copy", unexpected_copy)
+    copied, failed = sync_module.copy_tracks_to_ipod([track], tmp_path)
 
     assert failed == [] and copied[0][1] == "F00/0_Song.mp3"
     f00 = tmp_path / "iPod_Control" / "Music" / "F00"

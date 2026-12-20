@@ -87,7 +87,15 @@ def test_sync_reports_per_track_progress(tmp_path, monkeypatch):
         return fake_diff
 
     def fake_sync_playlist(
-        _cfg, _db, _name, *, diff, on_event=None, on_conflict=None, target_name=None
+        _cfg,
+        _db,
+        _name,
+        *,
+        diff,
+        on_event=None,
+        on_conflict=None,
+        target_name=None,
+        cancelled=None,
     ):
         # Mimic copy_tracks_to_ipod: fire on_event once per track in order.
         for i, track in enumerate(diff.to_add, start=1):

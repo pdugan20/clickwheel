@@ -143,7 +143,18 @@ export const fixtures: Fixture[] = [
     },
   },
   {
-    name: 'add_artist · happy path',
+    name: 'sync · copy failed',
+    description: 'The original device playlist is unchanged.',
+    structuredContent: {
+      playlist: 'Road trip',
+      synced: false,
+      added: 0,
+      failed: 1,
+      library_updated: false,
+    },
+  },
+  {
+    name: 'add_artist · partial copy',
     description: 'Push all of Wilco — 124 tracks, 2 failed.',
     structuredContent: {
       artist: 'Wilco',

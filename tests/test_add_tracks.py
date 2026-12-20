@@ -94,7 +94,7 @@ def _stub_ipod_and_copy(monkeypatch, *, already_on_ipod=None, fail_paths=None):
 
     monkeypatch.setattr("clickwheel.ipod.get_ipod_tracks", fake_get_tracks)
 
-    def fake_copy(tracks, _mount, on_progress):
+    def fake_copy(tracks, _mount, on_progress, *, ipod_db, created_paths):
         copied = []
         failed = []
         for i, t in enumerate(tracks, start=1):
