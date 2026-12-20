@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import shutil
-import tempfile
+import stat
+from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,12 +19,82 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Leave headroom for classic firmware by limiting the entire iTunesDB
+# location, including its directory, to gnupod's 49-character budget.
+MAX_LOCATION_CHARS = 49
+_MUSIC_PREFIX = ":iPod_Control:Music:"
+
+
+def _location_key(location: str) -> str:
+    """Compare iTunesDB locations using either separator and ignoring case."""
+    return location.lstrip(":").replace(":", "/").lower()
+
+
+def _listed_paths(
+    ipod_mount: Path, ipod_db: dict | None = None, *, missing_ok: bool = False
+) -> set[str] | None:
+    """Reserve even missing files named by the database. None disables reuse."""
+    from clickwheel.ipod import get_ipod_tracks, read_ipod
+
+    try:
+        if ipod_db is None:
+            ipod_db = read_ipod(ipod_mount)
+        tracks = get_ipod_tracks(ipod_db)
+        if not tracks and not isinstance(ipod_db.get("mhlt"), list):
+            return None
+        return {_location_key(t.get("location") or "") for t in tracks}
+    except FileNotFoundError:
+        return set() if missing_ok else None
+    except Exception:
+        logger.warning("Could not read the iTunesDB", exc_info=True)
+        return None
+
+
+def _matches_copy(src: Path, dest: Path) -> bool:
+    """An unlisted file may still belong to another pending database write."""
+    info = dest.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size != src.stat().st_size:
+        return False
+    with src.open("rb") as original, dest.open("rb") as existing:
+        while block := original.read(1024 * 1024):
+            if existing.read(len(block)) != block:
+                return False
+        return not existing.read(1)
+
+
+def _reserve_track_path(
+    folder: Path, src: Path, taken: set[str], *, allow_reuse: bool
+) -> tuple[Path, bool]:
+    """Return a short destination and whether this transfer created it."""
+    stem = re.sub(r"[^A-Za-z0-9]+", "_", src.stem).strip("_")
+    room = MAX_LOCATION_CHARS - len(f"{_MUSIC_PREFIX}{folder.name}/") - len(src.suffix)
+    for n in count():
+        tag = f"{n:x}_"
+        keep = room - len(tag)
+        if keep < 0:
+            raise OSError("No short iPod filename available")
+        tail = stem[-keep:].lstrip("_") if keep else ""
+        dest = folder / (tag + tail + src.suffix)
+        key = _location_key(f"{_MUSIC_PREFIX}{folder.name}/{dest.name}")
+        if key in taken:
+            continue
+        try:
+            dest.touch(exist_ok=False)
+        except FileExistsError:
+            if not allow_reuse or not _matches_copy(src, dest):
+                continue
+            created = False
+        else:
+            created = True
+        taken.add(key)
+        return dest, created
+
 
 def track_to_trackinfo(track: dict, ipod_filename: str) -> TrackInfo:
     """Convert a clickwheel DB track dict to an iTunesDB TrackInfo."""
     fmt = (track.get("format") or "mp3").lower()
     # iPod paths use colon separators
-    ipod_path = f":iPod_Control:Music:{ipod_filename}"
+    ipod_path = f"{_MUSIC_PREFIX}{ipod_filename}"
 
     return TrackInfo(
         title=track.get("title") or "Unknown",
@@ -46,6 +118,9 @@ def copy_tracks_to_ipod(
     tracks: list[dict],
     ipod_mount: Path,
     progress_callback=None,
+    *,
+    ipod_db: dict | None = None,
+    created_paths: list[str] | None = None,
 ) -> tuple[list[tuple[dict, str]], list[dict]]:
     """Copy track files to iPod Music directory.
 
@@ -53,47 +128,58 @@ def copy_tracks_to_ipod(
     (track_dict, ipod_relative_path) tuples for tracks that were
     successfully copied, and ``failed`` is the list of track dicts that
     could not be copied.
+
+    A byte-identical unlisted file can satisfy a retry without being rewritten.
+    Only newly created locations go into created_paths for cancellation cleanup.
     """
     music_dir = ipod_mount / "iPod_Control" / "Music"
     music_dir.mkdir(parents=True, exist_ok=True)
-
-    # Create F00..F49 subdirectories
     for i in range(50):
         (music_dir / f"F{i:02d}").mkdir(exist_ok=True)
 
     copied: list[tuple[dict, str]] = []
     failed: list[dict] = []
+    listed = _listed_paths(ipod_mount, ipod_db, missing_ok=True)
+    taken = listed if listed is not None else set()
 
     for i, track in enumerate(tracks):
         src = Path(track["path"])
         subdir = f"F{i % 50:02d}"
-        dest = music_dir / subdir / src.name
-        reserved = False
-        ok = False
+        created = False
         try:
-            # Cancellation may only clean up files created by this transfer.
-            # Never truncate an existing track, even on a name collision.
-            try:
-                dest.touch(exist_ok=False)
-            except FileExistsError:
-                with tempfile.NamedTemporaryFile(
-                    dir=dest.parent, suffix=src.suffix, delete=False
-                ) as tmp:
-                    dest = Path(tmp.name)
-            reserved = True
-            shutil.copy(str(src), str(dest))
-            copied.append((track, f"{subdir}/{dest.name}"))
+            dest, created = _reserve_track_path(
+                music_dir / subdir, src, taken, allow_reuse=listed is not None
+            )
+            rel = f"{subdir}/{dest.name}"
+            if created:
+                shutil.copy(str(src), str(dest))
+                if created_paths is not None:
+                    created_paths.append(_MUSIC_PREFIX + rel)
+            copied.append((track, rel))
             ok = True
         except OSError:
-            if reserved:
+            if created:
                 with contextlib.suppress(OSError):
                     dest.unlink()
             failed.append(track)
+            ok = False
 
         if progress_callback and progress_callback(i + 1, len(tracks), ok) is False:
             break
 
     return copied, failed
+
+
+def discard_uncommitted_copies(ipod_mount: Path, created_paths: list[str]) -> None:
+    """Keep anything another transfer has claimed since we started copying."""
+    if not created_paths:
+        return
+    listed = _listed_paths(ipod_mount)
+    if listed is None:
+        return  # Without a current database we cannot prove these are unused.
+    unlink_ipod_track_files(
+        ipod_mount, [loc for loc in created_paths if _location_key(loc) not in listed]
+    )
 
 
 def unlink_ipod_track_files(
@@ -322,7 +408,7 @@ def write_ipod_db(
             # write — too late for our matching pass below.
             ti.dbid = generate_dbid()
         new_track_infos.append(ti)
-        new_locations.add(ti.location)
+        new_locations.add(_location_key(ti.location))
         if track.get("path"):
             # Keyed by dbid: write_itunesdb's artwork step matches tracks
             # to source files by dbid. track_id is still 0 here, so keying
@@ -350,8 +436,10 @@ def write_ipod_db(
             existing_playlists = get_ipod_playlists(ipod_db, for_write=True)
             for t in existing_tracks:
                 loc = t.get("location") or ""
-                if loc in new_locations:
-                    continue  # new copy wins for matching paths
+                if _location_key(loc) in new_locations:
+                    # A delayed retry must not evict a track added since the copy.
+                    logger.error("An iPod track already owns the copied location")
+                    return False
                 if loc in remove_locs:
                     removed_locations.add(loc)
                     if t.get("trackID") is not None:

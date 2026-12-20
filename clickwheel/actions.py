@@ -2000,11 +2000,12 @@ def _check_cancelled(cancelled: Event | None) -> None:
 
 def _copy_tracks(
     cfg: Config,
+    ipod_db: dict,
     tracks: list[dict],
     on_event: Callable[[SyncEvent], None] | None,
     cancelled: Event | None,
 ) -> tuple[list[tuple[dict, str]], list[dict]]:
-    from clickwheel.ipod.sync import copy_tracks_to_ipod, unlink_ipod_track_files
+    from clickwheel.ipod.sync import copy_tracks_to_ipod, discard_uncommitted_copies
 
     _require_playable(tracks)
     _check_cancelled(cancelled)
@@ -2024,13 +2025,12 @@ def _copy_tracks(
             on_event(SyncEvent(current, total, tracks[current - 1], ok))
         return not (cancelled and cancelled.is_set())
 
-    copied, failed = copy_tracks_to_ipod(tracks, cfg.ipod_mount, progress)
+    created_paths: list[str] = []
+    copied, failed = copy_tracks_to_ipod(
+        tracks, cfg.ipod_mount, progress, ipod_db=ipod_db, created_paths=created_paths
+    )
     if cancelled and cancelled.is_set():
-        # The copy engine reserves a fresh file for each track. Before the
-        # database write these files belong exclusively to this transfer.
-        unlink_ipod_track_files(
-            cfg.ipod_mount, [f":iPod_Control:Music:{rel}" for _, rel in copied]
-        )
+        discard_uncommitted_copies(cfg.ipod_mount, created_paths)
         raise TransferCancelledError("iPod transfer cancelled.")
     return copied, failed
 
@@ -2179,7 +2179,7 @@ def sync_playlist(
         merged.extend(t for key, t in local.items() if key not in seen)
         spec = IpodPlaylistSpec(name=ipod_playlist_name, tracks=merged)
 
-    copied, failed = _copy_tracks(cfg, diff.to_add, on_event, cancelled)
+    copied, failed = _copy_tracks(cfg, ipod_db, diff.to_add, on_event, cancelled)
     # Never replace a named playlist with a partial copy. Successfully
     # copied tracks can still be added to the device library.
     result = SyncResult(
@@ -2263,9 +2263,10 @@ def add_tracks_to_ipod(
 
     _require_playable(tracks)
     _check_cancelled(cancelled)
-    index = _Recordings(get_ipod_tracks(require_ipod(cfg)), db)
+    ipod_db = require_ipod(cfg)
+    index = _Recordings(get_ipod_tracks(ipod_db), db)
     to_add = [t for t in tracks if index.match(t) is None]
-    copied, failed = _copy_tracks(cfg, to_add, on_event, cancelled)
+    copied, failed = _copy_tracks(cfg, ipod_db, to_add, on_event, cancelled)
     result = SyncResult(
         copied=copied,
         failed=failed,

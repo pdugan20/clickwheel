@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -365,9 +366,145 @@ def test_sync_preserves_playlist_rules_and_device_categories(device):
     assert [tracks[tid] for tid in favorites["item_track_ids"]] == [222]
 
 
-def test_cancelled_copy_preserves_existing_files_and_database(device, monkeypatch):
-    from threading import Event
+def test_pending_retry_preserves_both_recordings_with_colliding_names(
+    device, sample_track, monkeypatch
+):
+    cfg, db, _ = device
+    seed(cfg, [])
+    # Equal sizes, same short name, different last byte.
+    paths = []
+    for i, name in enumerate(["01 - Intro.mp3", "01 Intro.mp3"]):
+        path = cfg.music_dir / name
+        path.write_bytes(b"a" * 99 + bytes([i]))
+        paths.append(str(path))
+        db.upsert_track(
+            {**sample_track, "path": str(path), "file_size": 100, "title": path.stem}
+        )
+    db.commit()
 
+    with monkeypatch.context() as m:
+        m.setattr(sync, "write_itunesdb", Mock(return_value=False))
+        pending = actions.add_tracks_to_ipod(cfg, db, paths[:1])
+    assert pending.copied and not pending.library_updated
+    second = actions.add_tracks_to_ipod(cfg, db, paths[1:])
+    assert second.library_updated and second.copied
+    assert actions.retry_ipod_db_write(cfg, pending)
+
+    music = cfg.ipod_mount / "iPod_Control" / "Music"
+    actual = {
+        t["title"]: (
+            music / t["location"].removeprefix(":iPod_Control:Music:")
+        ).read_bytes()
+        for t in read_device(cfg)[0]
+    }
+    assert actual == {Path(p).stem: Path(p).read_bytes() for p in paths}
+    assert pending.copied[0][1] != second.copied[0][1]
+
+
+def test_stale_retry_cannot_replace_a_recording_that_now_owns_the_path(device):
+    cfg, db, _ = device
+    seed(cfg, [])
+    track = db.get_playlist("Mix")[0]
+    pending, failed = sync.copy_tracks_to_ipod([track], cfg.ipod_mount)
+    assert pending and not failed
+    # Another transfer committed this same byte-identical file under its own title.
+    other = {**track, "title": "Other"}
+    copied, failed = sync.copy_tracks_to_ipod([other], cfg.ipod_mount)
+    assert copied[0][1] == pending[0][1] and not failed
+    assert sync.write_ipod_db(cfg.ipod_mount, copied)
+
+    database = cfg.ipod_mount / "iPod_Control" / "iTunes" / "iTunesDB"
+    before = database.read_bytes()
+    assert not actions.retry_ipod_db_write(cfg, actions.SyncResult(copied=pending))
+    assert database.read_bytes() == before
+    assert [t["title"] for t in read_device(cfg)[0]] == ["Other"]
+
+    # A fresh add can allocate a new location and keep both records.
+    result = actions.add_tracks_to_ipod(cfg, db, [track["path"]])
+    assert result.library_updated and result.copied[0][1] != copied[0][1]
+    assert {t["title"] for t in read_device(cfg)[0]} == {"Other", track["title"]}
+    again = actions.add_tracks_to_ipod(cfg, db, [track["path"]])
+    assert again.library_updated and not again.copied
+
+
+def test_source_read_error_does_not_remove_an_unlisted_file(device, monkeypatch):
+    cfg, db, paths = device
+    seed(cfg, [])
+    folder = cfg.ipod_mount / "iPod_Control" / "Music" / "F00"
+    folder.mkdir(parents=True)
+    original = folder / "0_disc1.mp3"
+    original.write_bytes(b"pending")
+    copy = Mock(side_effect=OSError("cannot read source"))
+    monkeypatch.setattr(sync.shutil, "copy", copy)
+    result = actions.add_tracks_to_ipod(cfg, db, paths[:1])
+    copy.assert_called_once()
+    assert result.failed and not result.copied
+    assert list(folder.iterdir()) == [original]
+    assert original.read_bytes() == b"pending"
+
+
+def test_cancelled_retry_keeps_reused_file_and_removes_only_new_copy(device):
+    cfg, db, paths = device
+    seed(cfg, [])
+    old, failed = sync.copy_tracks_to_ipod(db.get_playlist("Mix")[:1], cfg.ipod_mount)
+    assert old and not failed
+    previous = cfg.ipod_mount / "iPod_Control" / "Music" / old[0][1]
+    cancelled = Event()
+
+    def stop_after_second(event):
+        if event.current == 2:
+            cancelled.set()
+
+    with pytest.raises(actions.TransferCancelledError):
+        actions.add_tracks_to_ipod(
+            cfg, db, paths, cancelled=cancelled, on_event=stop_after_second
+        )
+    assert list(cfg.ipod_mount.rglob("*.mp3")) == [previous]
+    assert previous.read_bytes() == Path(paths[0]).read_bytes()
+    assert read_device(cfg)[0] == []
+
+
+def test_cancelled_transfer_keeps_file_claimed_by_another_sync(device):
+    cfg, db, paths = device
+    seed(cfg, [])
+    cancelled = Event()
+
+    def finish_another_sync(event):
+        # The first transfer has copied the bytes but has not written the DB.
+        other = actions.add_tracks_to_ipod(cfg, db, paths[:1])
+        assert other.library_updated and other.copied
+        cancelled.set()
+
+    with pytest.raises(actions.TransferCancelledError):
+        actions.add_tracks_to_ipod(
+            cfg, db, paths, cancelled=cancelled, on_event=finish_another_sync
+        )
+    [track], _ = read_device(cfg)
+    target = cfg.ipod_mount / track["location"].lstrip(":").replace(":", "/")
+    assert target.read_bytes() == Path(paths[0]).read_bytes()
+
+
+@pytest.mark.parametrize("error", [OSError("read failed"), FileNotFoundError()])
+def test_cancellation_leaves_copies_alone_if_database_cannot_be_checked(
+    device, monkeypatch, error
+):
+    cfg, db, paths = device
+    seed(cfg, [])
+    cancelled = Event()
+
+    def lose_database(event):
+        monkeypatch.setattr(ipod, "read_ipod", Mock(side_effect=error))
+        cancelled.set()
+
+    with pytest.raises(actions.TransferCancelledError):
+        actions.add_tracks_to_ipod(
+            cfg, db, paths, cancelled=cancelled, on_event=lose_database
+        )
+    [copy] = cfg.ipod_mount.rglob("*.mp3")
+    assert copy.read_bytes() == Path(paths[0]).read_bytes()
+
+
+def test_cancelled_copy_preserves_existing_files_and_database(device, monkeypatch):
     cfg, db, paths = device
     seed(cfg, [])
     folder = cfg.ipod_mount / "iPod_Control" / "Music" / "F00"
