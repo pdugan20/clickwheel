@@ -491,6 +491,7 @@ def scan_library(
     db_paths = db.get_all_tracked_paths()
     result = ScanResult()
     disk_files: list[Path] = []
+    missing_outputs: set[str] = set()
 
     def discovery_error(_error: OSError) -> None:
         result.errors += 1
@@ -531,13 +532,33 @@ def scan_library(
                 db.commit()
             _emit_scan_progress(on_progress, i, result)
 
-        # Converted tracks live outside music_dir. Only their owner can
-        # establish their location. Never infer their absence from this walk.
+        # Only check explicitly recorded conversions. An absent file on a
+        # reachable volume is different from an unavailable output directory.
         if full:
             for row in db.list_transcodes():
                 out = Path(row["output_path"])
-                if out.exists() and (track := scan_file(out)):
-                    db.upsert_track(track)
+                try:
+                    out.stat()
+                except FileNotFoundError:
+                    root = (
+                        cfg.transcode_dir
+                        if out.is_relative_to(cfg.transcode_dir)
+                        else out.parent
+                    )
+                    try:
+                        root.stat()
+                    except OSError:
+                        result.errors += 1
+                    else:
+                        if str(out) in db_paths:
+                            missing_outputs.add(str(out))
+                except OSError:
+                    result.errors += 1
+                else:
+                    if track := scan_file(out):
+                        db.upsert_track(track)
+                    else:
+                        result.errors += 1
 
     if not complete:
         # A partial walk cannot establish absence. Force a fresh attempt.
@@ -549,6 +570,7 @@ def scan_library(
         for p in db_paths.difference(map(str, disk_files))
         if Path(p).is_relative_to(cfg.music_dir)
     }
+    missing.update(missing_outputs)
     if missing:
         result.missing = db.mark_missing(missing)
     db.set_scan_meta("last_scan_completed", str(time.time()))

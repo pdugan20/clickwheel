@@ -258,3 +258,44 @@ def test_cache_failure_reaches_both_adapters(delivery, monkeypatch):
     with pytest.raises(ToolError, match="cache"):
         tools.submit_scrobbles()
     send.assert_not_called()
+
+
+def test_failed_upgrade_rolls_back_all_new_columns_before_retry(tmp_path, monkeypatch):
+    path = tmp_path / "upgrade.db"
+    connect = sqlite3.connect
+    with closing(connect(path)) as old:
+        old.executescript("""
+            CREATE TABLE scrobble_cache (id INTEGER PRIMARY KEY, artist TEXT,
+                album TEXT, title TEXT, timestamp INTEGER, duration_seconds REAL,
+                submitted INTEGER DEFAULT 0, submitted_at TIMESTAMP,
+                UNIQUE(artist,title,timestamp));
+            INSERT INTO scrobble_cache(artist, title, timestamp)
+                VALUES ('Artist','Pending',10);
+            CREATE TABLE transcodes(source_path TEXT PRIMARY KEY, source_mtime REAL,
+                output_path TEXT, bitrate INTEGER, converted_at TIMESTAMP);
+            INSERT INTO transcodes VALUES ('song.flac', 1, 'song.mp3', 320, NULL);
+        """)
+
+    class InterruptedUpgrade(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if "ADD COLUMN output_size" in sql:
+                raise sqlite3.OperationalError("interrupted migration")
+            return super().execute(sql, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            sqlite3, "connect", lambda name: connect(name, factory=InterruptedUpgrade)
+        )
+        with pytest.raises(sqlite3.OperationalError, match="interrupted migration"):
+            Database(path)
+    with closing(connect(path)) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert "submission_started_at" not in {
+            r[1] for r in raw.execute("PRAGMA table_info(scrobble_cache)")
+        }
+        assert "output_mtime_ns" not in {
+            r[1] for r in raw.execute("PRAGMA table_info(transcodes)")
+        }
+    with closing(Database(path)) as db:
+        assert actions.read_pending_scrobbles(db)[0]["title"] == "Pending"
+        assert db.get_transcode("song.flac")["bitrate"] == 320

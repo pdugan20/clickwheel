@@ -57,7 +57,9 @@ CREATE TABLE IF NOT EXISTS tracks (
     has_art INTEGER DEFAULT 0,
     art_width INTEGER,
     art_height INTEGER,
-    scanned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    scanned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    mtime REAL,
+    missing_since TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS playlists (
@@ -195,12 +197,23 @@ class Database:
         self._editing_playlist = False
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
-        self._init_schema()
+        try:
+            self._init_schema()
+        except BaseException:
+            self.conn.close()
+            raise
 
     def _init_schema(self) -> None:
         self.conn.executescript(SCHEMA)
-        self._migrate()
-        self.conn.commit()
+        if self.conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+            # The CLI and MCP server can open the same pre-upgrade index.
+            # Serialize the schema checks with the ALTERs, then recheck the
+            # version in case another process migrated it while we waited.
+            with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                if self.conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+                    self._migrate()
+                    self.conn.execute("PRAGMA user_version = 1")
 
     def _migrate(self) -> None:
         """Run schema migrations for columns added after initial release."""
@@ -235,11 +248,8 @@ class Database:
 
         # Older releases left gaps when tracks were removed. Normalize once
         # so position is a zero-based page cursor, without editing timestamps.
-        if self.conn.execute("PRAGMA user_version").fetchone()[0] == 0:
-            with self.playlist_edit():
-                for row in self.conn.execute("SELECT id FROM playlists").fetchall():
-                    self._compact_positions(row["id"])
-                self.conn.execute("PRAGMA user_version = 1")
+        for row in self.conn.execute("SELECT id FROM playlists").fetchall():
+            self._compact_positions(row["id"])
 
     def _compact_positions(self, playlist_id: int) -> None:
         rows = self.conn.execute(

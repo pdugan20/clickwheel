@@ -102,3 +102,59 @@ def test_path_queries_respect_sqlite_limits(populated_db, check):
         assert check(db, paths + paths) == "20 MB · 2 albums"
     else:
         assert check(db, paths + paths) == 21_000_000
+
+
+def cache_conversion(cfg, db, source):
+    from shutil import copy2
+
+    from clickwheel.library import scan_file
+
+    output = cfg.transcode_dir / "Album" / "Song.mp3"
+    output.parent.mkdir(parents=True)
+    copy2(source, output)
+    db.upsert_track(scan_file(output))
+    db.record_transcode("Song.flac", 1.0, str(output), 320)
+    db.save_playlist("Converted", [str(output), str(source)])
+    return output
+
+
+def test_full_scan_marks_deleted_conversion_missing_and_preserves_ids(indexed, tmp_db):
+    cfg, source = indexed
+    output = cache_conversion(cfg, tmp_db, source)
+    ids = [track["id"] for track in tmp_db.get_playlist("Converted")]
+    output.unlink()
+    missing = actions.scan_library(cfg, tmp_db, full=True)
+    assert missing.missing == 1 and missing.errors == 0
+    assert str(output) not in tmp_db.get_all_tracked_paths()
+    assert [t["id"] for t in tmp_db.get_missing_tracks_in_playlist("Converted")] == ids[
+        :1
+    ]
+    assert actions.scan_library(cfg, tmp_db, full=True).missing == 0
+    output.write_bytes(source.read_bytes())
+    actions.scan_library(cfg, tmp_db, full=True)
+    assert not tmp_db.get_missing_tracks_in_playlist("Converted")
+    assert [track["id"] for track in tmp_db.get_playlist("Converted")] == ids
+    output.unlink()
+    actions.scan_library(cfg, tmp_db, full=True)
+    assert actions.heal_playlist(tmp_db, "Converted")["remaining"] == 1
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_unavailable_conversion_is_not_a_deletion(
+    indexed, tmp_db, monkeypatch, offline
+):
+    cfg, source = indexed
+    output = cache_conversion(cfg, tmp_db, source)
+    stat = Path.stat
+
+    def unavailable(p, *a, **kw):
+        if p == output or (offline and p.is_relative_to(cfg.transcode_dir)):
+            if offline:
+                raise FileNotFoundError("volume offline")
+            raise PermissionError("read denied")
+        return stat(p, *a, **kw)
+
+    monkeypatch.setattr(Path, "stat", unavailable)
+    result = actions.scan_library(cfg, tmp_db, full=True)
+    assert result.errors == 1 and result.missing == 0
+    assert actions.heal_playlist(tmp_db, "Converted")["remaining"] == 2
