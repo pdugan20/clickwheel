@@ -101,6 +101,9 @@ def test_same_title_different_discs_survive_real_database_round_trip(device):
     tracks, lists = read_device(cfg)
     assert [t["discNumber"] for t in tracks] == [1]
     assert lists == {"Existing": [1], "Mix": [1]}
+    raw = ipod.read_ipod(cfg.ipod_mount)
+    for playlist in raw["mhlp"]:
+        assert playlist["trackCount"] == len(playlist["items"]) == 1
 
 
 def test_last_track_removal_round_trips_empty_database(device):

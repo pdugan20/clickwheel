@@ -196,7 +196,9 @@ def _safe_to_retry(exc: Exception) -> bool:
     # pylast wraps transport errors from different HTTP clients. A connection
     # failure precedes the request. A read timeout may follow an accepted POST.
     if isinstance(exc, pylast.WSError):
-        return True
+        # pylast uses the same exception for explicit API rejections and
+        # HTTP server errors. A gateway can fail after forwarding the POST.
+        return str(exc.get_id()) not in {"500", "502", "503", "504"}
     cause = getattr(exc, "underlying_error", exc)
     return (
         type(cause).__name__ in {"ConnectError", "ConnectTimeout", "PoolTimeout"}

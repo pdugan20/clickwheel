@@ -157,16 +157,36 @@ def test_cli_status_tracks_final_submission_outcome(
     assert len(actions.read_pending_scrobbles(db)) == exit_code
 
 
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_ambiguous_network_timeout_is_held_across_calls(delivery, wrapped, monkeypatch):
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TimeoutError("waiting for response"),
+        pylast.NetworkError(None, TimeoutError("waiting for response")),
+        pylast.WSError(None, 504, "gateway timeout"),
+        pylast.WSError(None, 502, "bad gateway"),
+    ],
+)
+def test_ambiguous_network_timeout_is_held_across_calls(delivery, failure):
     cfg, db, play, send = delivery
     scrobble.cache_scrobbles(db.conn, [play])
-    failure = TimeoutError("waiting for response")
-    send.side_effect = pylast.NetworkError(None, failure) if wrapped else failure
+    send.side_effect = failure
     result = actions.submit_pending_scrobbles(cfg, db)
     assert result.unconfirmed == 1 and result.remaining_pending == 0
     assert actions.submit_pending_scrobbles(cfg, db).unconfirmed == 1
     send.assert_called_once()
+
+
+def test_definitive_session_rejection_can_retry_after_reauthorization(delivery):
+    cfg, db, play, send = delivery
+    scrobble.cache_scrobbles(db.conn, [play])
+    send.side_effect = [pylast.WSError(None, 9, "invalid session"), None]
+    failure = actions.submit_pending_scrobbles(cfg, db)
+    assert failure.failed == failure.remaining_pending == 1
+    assert not failure.submitted and not failure.unconfirmed
+    cfg.lastfm_session_key = "renewed"
+    retry = actions.submit_pending_scrobbles(cfg, db)
+    assert retry.submitted == 1 and retry.remaining_pending == 0
+    assert send.call_count == 2
 
 
 def test_mcp_reports_unconfirmed_in_dry_run_and_submission(delivery, monkeypatch):
