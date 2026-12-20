@@ -6,10 +6,8 @@ per-track callbacks. The `state://clickwheel/sync-progress` MCP resource
 reads from here so the sync-result iframe can poll for live updates
 while a tool is mid-call.
 
-The state is a single global because realistic clickwheel usage has at
-most one sync running at a time. If we ever need concurrent operations,
-swap the dict for keyed-by-operation-id storage and have tools pass an
-id back to the iframe via toolInfo._meta.
+The iPod tools serialize device mutations. Only the worker holding the
+device lock may start, update, or finish the current transfer.
 """
 
 from __future__ import annotations

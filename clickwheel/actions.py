@@ -1899,6 +1899,8 @@ def _copy_tracks(
         )
 
     def progress(current: int, total: int, ok: bool = True) -> bool:
+        if cancelled and cancelled.is_set():
+            return False
         if on_event and 1 <= current <= len(tracks):
             on_event(SyncEvent(current, total, tracks[current - 1], ok))
         return not (cancelled and cancelled.is_set())

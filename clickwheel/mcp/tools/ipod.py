@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from typing import Annotated
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
+from threading import Event, Lock
+from typing import Annotated, TypeVar
 
+import anyio
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult
 from pydantic import Field
 
@@ -41,6 +46,44 @@ from clickwheel.mcp.models import (
 from clickwheel.mcp.ui import ui_tool_meta
 from clickwheel.mcp.ui_resources import IPOD_CAPACITY_URI, SYNC_RESULT_URI
 
+_T = TypeVar("_T")
+_device_lock = Lock()
+
+
+@contextmanager
+def _device_operation() -> Iterator[None]:
+    """Hold ownership until the worker actually exits, including on cancellation."""
+    if not _device_lock.acquire(blocking=False):
+        raise ToolError("An iPod operation is in progress. Try again later.")
+    try:
+        yield
+    finally:
+        _device_lock.release()
+
+
+async def _run_transfer(worker: Callable[[Event], _T]) -> _T:
+    cancelled = Event()
+
+    def run() -> _T:
+        with _device_operation():
+            try:
+                return worker(cancelled)
+            except (actions.AmbiguousTrackError, actions.UnsupportedTrackError) as exc:
+                raise ToolError(str(exc)) from exc
+            finally:
+                _sync_state.finish()
+
+    task = asyncio.create_task(asyncio.to_thread(run))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        cancelled.set()
+        # An in-flight copy needs to clean up. A database write that has
+        # already begun must finish before the next operation can start.
+        with anyio.CancelScope(shield=True), suppress(Exception):
+            await asyncio.shield(task)
+        raise
+
 
 def _push_progress(
     loop: asyncio.AbstractEventLoop,
@@ -64,6 +107,8 @@ def _push_progress(
     artist = ev.track.get("artist") or "Unknown"
     title = ev.track.get("title") or "Unknown"
     message = f"{artist} — {title}"
+    if not ev.ok:
+        message = f"Failed to process {message}"
     _sync_state.update(ev.current, ev.total, message)
     future = asyncio.run_coroutine_threadsafe(
         ctx.report_progress(ev.current, ev.total, message),
@@ -312,19 +357,18 @@ async def sync_playlist_to_ipod(
     cfg = load_config()
     loop = asyncio.get_running_loop()
 
-    def worker() -> tuple[actions.Diff | None, actions.SyncResult | None, dict | None]:
+    def worker(
+        cancelled: Event,
+    ) -> tuple[actions.Diff | None, actions.SyncResult | None, dict | None]:
         db = Database(cfg.db_path)
         try:
             diff = actions.compute_diff(cfg, db, playlist)
-            if not diff.to_add and not diff.to_remove and not on_conflict:
-                # No tracks to copy AND no explicit conflict resolution
-                # requested — if the iPod playlist already exists with
-                # the right contents, this is a no-op. But if the
-                # iPod-side playlist is missing entirely (sync was done
-                # by an older version that only copied tracks), we
-                # still want to write it. Let sync_playlist sort it out
-                # below; it'll just no-op the copy step.
-                pass
+            if diff.device_playlist_matches and not on_conflict:
+                if not diff.artwork_sources:
+                    return diff, None, None
+                actions._check_cancelled(cancelled)
+                updated = actions.backfill_ipod_artwork(cfg, diff)
+                return diff, actions.SyncResult(library_updated=updated), None
 
             _sync_state.start(
                 kind="sync",
@@ -345,6 +389,7 @@ async def sync_playlist_to_ipod(
                     on_event=on_event,
                     on_conflict=on_conflict,
                     target_name=target_name,
+                    cancelled=cancelled,
                 )
             except actions.PlaylistConflictError as exc:
                 return (
@@ -360,9 +405,8 @@ async def sync_playlist_to_ipod(
             return diff, result, None
         finally:
             db.close()
-            _sync_state.finish()
 
-    diff, result, conflict = await asyncio.to_thread(worker)
+    diff, result, conflict = await _run_transfer(worker)
 
     if conflict is not None:
         text = (
@@ -383,37 +427,39 @@ async def sync_playlist_to_ipod(
         return render(text, data)
 
     if result is None:
-        # Defensive: shouldn't happen on a non-conflict path.
+        # The playlist already matches, including playback order.
         return render(
             f"iPod already matches '{playlist}' — nothing to do.",
             {"synced": False, "playlist": playlist},
         )
 
     final_name = target_name if on_conflict == "rename" else playlist
-    if result.library_updated:
-        if result.copied:
-            text = (
-                f"Synced '{playlist}' to the iPod as '{final_name}': "
-                f"added {format_count(len(result.copied), 'track')} "
-                f"({format_bytes(diff.add_size_bytes) if diff else '?'}). "
-                "Offer to eject the iPod when ready."
-            )
-        else:
-            text = (
-                f"Updated the iPod's '{final_name}' playlist — all "
-                "tracks were already on the device. Offer to eject when "
-                "ready."
-            )
-    else:
+    synced = result.library_updated and not result.failed
+    if result.failed:
         text = (
-            f"Synced '{playlist}', but the iPod's library wasn't fully "
-            "updated. The music copied but may not be visible yet — "
-            "suggest re-running the sync or using `clickwheel sync` "
-            "for retry support."
+            f"{len(result.failed)} track copies failed. "
+            f"The iPod playlist '{final_name}' was left unchanged."
         )
+        if result.copied:
+            text += (
+                f" {len(result.copied)} tracks added to the library."
+                if result.library_updated
+                else " The library update also failed."
+            )
+    elif not result.library_updated:
+        text = f"The library update failed. Could not sync '{final_name}'."
+    elif result.copied:
+        text = (
+            f"Synced '{playlist}' to the iPod as '{final_name}'. "
+            f"Added {format_count(len(result.copied), 'track')} "
+            f"({format_bytes(diff.add_size_bytes) if diff else '?'}). "
+            "Offer to eject the iPod when ready."
+        )
+    else:
+        text = f"Updated '{final_name}' on the iPod. All tracks were already present."
 
     data = {
-        "synced": True,
+        "synced": synced,
         "playlist": playlist,
         "ipod_playlist": final_name,
         "on_conflict": on_conflict,
@@ -482,7 +528,7 @@ async def add_tracks_to_ipod(
     cfg = load_config()
     loop = asyncio.get_running_loop()
 
-    def worker() -> actions.SyncResult:
+    def worker(cancelled: Event) -> actions.SyncResult:
         db = Database(cfg.db_path)
         try:
             _sync_state.start(
@@ -495,12 +541,13 @@ async def add_tracks_to_ipod(
             def on_event(ev: actions.SyncEvent) -> None:
                 _push_progress(loop, ctx, ev)
 
-            return actions.add_tracks_to_ipod(cfg, db, paths, on_event=on_event)
+            return actions.add_tracks_to_ipod(
+                cfg, db, paths, on_event=on_event, cancelled=cancelled
+            )
         finally:
             db.close()
-            _sync_state.finish()
 
-    result = await asyncio.to_thread(worker)
+    result = await _run_transfer(worker)
 
     if not result.copied and not result.failed:
         if result.kept_in_place_count:
@@ -518,7 +565,15 @@ async def add_tracks_to_ipod(
         }
         return render(text, data)
 
-    if result.library_updated:
+    if result.failed:
+        text = f"{len(result.failed)} track copies failed."
+        if result.copied:
+            text += (
+                f" {len(result.copied)} tracks added to the library."
+                if result.library_updated
+                else " The library update also failed."
+            )
+    elif result.library_updated:
         copy_size = sum(t[0].get("file_size") or 0 for t in result.copied)
         suffix = (
             f" ({result.kept_in_place_count} already on the iPod)"
@@ -577,7 +632,7 @@ async def add_artist_to_ipod(
     cfg = load_config()
     loop = asyncio.get_running_loop()
 
-    def worker() -> tuple[list[str], actions.SyncResult | None]:
+    def worker(cancelled: Event) -> tuple[list[str], actions.SyncResult | None]:
         db = Database(cfg.db_path)
         try:
             paths = actions.collect_tracks_for_artist(db, artist)
@@ -594,13 +649,14 @@ async def add_artist_to_ipod(
             def on_event(ev: actions.SyncEvent) -> None:
                 _push_progress(loop, ctx, ev)
 
-            result = actions.add_tracks_to_ipod(cfg, db, paths, on_event=on_event)
+            result = actions.add_tracks_to_ipod(
+                cfg, db, paths, on_event=on_event, cancelled=cancelled
+            )
             return paths, result
         finally:
             db.close()
-            _sync_state.finish()
 
-    paths, result = await asyncio.to_thread(worker)
+    paths, result = await _run_transfer(worker)
 
     if not paths:
         return render(
@@ -625,7 +681,15 @@ async def add_artist_to_ipod(
         }
         return render(text, data)
 
-    if result.library_updated:
+    if result.failed:
+        text = f"{len(result.failed)} track copies failed."
+        if result.copied:
+            text += (
+                f" {len(result.copied)} tracks added to the library."
+                if result.library_updated
+                else " The library update also failed."
+            )
+    elif result.library_updated:
         copy_size = sum(t[0].get("file_size") or 0 for t in result.copied)
         suffix = (
             f" ({result.kept_in_place_count} already on the iPod)"
@@ -709,7 +773,7 @@ async def remove_tracks_from_ipod(
     cfg = load_config()
     loop = asyncio.get_running_loop()
 
-    def worker() -> actions.RemoveResult:
+    def worker(cancelled: Event) -> actions.RemoveResult:
         db = Database(cfg.db_path)
         try:
             _sync_state.start(
@@ -722,16 +786,24 @@ async def remove_tracks_from_ipod(
             def on_event(ev: actions.RemoveEvent) -> None:
                 _push_progress(loop, ctx, ev)
 
-            return actions.remove_tracks_from_ipod(cfg, db, paths, on_event=on_event)
+            return actions.remove_tracks_from_ipod(
+                cfg, db, paths, on_event=on_event, cancelled=cancelled
+            )
         finally:
             db.close()
-            _sync_state.finish()
 
-    result = await asyncio.to_thread(worker)
+    result = await _run_transfer(worker)
 
     n_removed = len(result.removed)
     n_not_matched = len(result.not_matched)
-    if n_removed == 0:
+    if not result.library_updated:
+        text = "The library update failed. No removals were confirmed."
+    elif result.cleanup_failed:
+        text = (
+            f"Removed {n_removed} from the library. File cleanup failed for "
+            f"{result.cleanup_failed}. Freed {format_bytes(result.bytes_freed)}."
+        )
+    elif n_removed == 0:
         if n_not_matched == 0:
             text = "No tracks specified."
         else:
@@ -739,17 +811,11 @@ async def remove_tracks_from_ipod(
                 f"None of the {n_not_matched} requested tracks are on the "
                 "iPod. Nothing to remove."
             )
-    elif result.library_updated:
+    else:
         text = (
             f"Removed {format_count(n_removed, 'track')} "
             f"({format_bytes(result.bytes_freed)} freed). "
             "Offer to eject the iPod when ready."
-        )
-    else:
-        text = (
-            f"{format_count(n_removed, 'track')} removed from the iPod's "
-            "library, but the database write didn't fully complete. "
-            "Suggest the CLI for retry."
         )
 
     data = {
@@ -805,7 +871,7 @@ async def remove_artist_from_ipod(
     cfg = load_config()
     loop = asyncio.get_running_loop()
 
-    def worker() -> actions.RemoveResult:
+    def worker(cancelled: Event) -> actions.RemoveResult:
         # We don't know the count until we read the iPod, so start with
         # an estimated total of 0; update() will reset to the real total
         # on the first tick.
@@ -818,30 +884,34 @@ async def remove_artist_from_ipod(
         def on_event(ev: actions.RemoveEvent) -> None:
             _push_progress(loop, ctx, ev)
 
-        try:
-            return actions.remove_artist_from_ipod(cfg, artist, on_event=on_event)
-        finally:
-            _sync_state.finish()
+        return actions.remove_artist_from_ipod(
+            cfg,
+            artist,
+            on_event=on_event,
+            cancelled=cancelled,
+        )
 
-    result = await asyncio.to_thread(worker)
+    result = await _run_transfer(worker)
 
     n_removed = len(result.removed)
-    if n_removed == 0:
+    if not result.library_updated:
+        text = "The library update failed. No removals were confirmed."
+    elif result.cleanup_failed:
+        text = (
+            f"Removed {n_removed} from the library. File cleanup failed for "
+            f"{result.cleanup_failed}. Freed {format_bytes(result.bytes_freed)}."
+        )
+    elif n_removed == 0:
         text = (
             f"No tracks by '{artist}' on the iPod. Nothing to remove. "
             "Names are matched via the canonical lead-artist rollup — "
             "check spelling, or use `list_ipod_tracks` to see what's there."
         )
-    elif result.library_updated:
+    else:
         text = (
             f"Removed {format_count(n_removed, 'track')} by {artist} "
             f"({format_bytes(result.bytes_freed)} freed). "
             "Offer to eject when done."
-        )
-    else:
-        text = (
-            f"{format_count(n_removed, 'track')} by {artist} removed but "
-            "the iPod's library wasn't fully updated. Suggest re-running."
         )
 
     data = {
@@ -885,7 +955,7 @@ def remove_ipod_playlist(
 
     Flagged destructive. After success: offer to eject.
     """
-    with open_session() as (cfg, _db):
+    with _device_operation(), open_session() as (cfg, _db):
         result = actions.remove_ipod_playlist(cfg, name)
         if result.library_updated:
             text = (
@@ -894,12 +964,11 @@ def remove_ipod_playlist(
             )
         else:
             text = (
-                f"Tried to remove '{name}' but the iPod's library "
-                "wasn't fully updated. Suggest re-running."
+                f"Playlist removal failed. Could not update the library for '{name}'."
             )
         data = {
             "ipod_playlist": name,
-            "removed_playlist": True,
+            "removed_playlist": result.library_updated,
             "library_updated": result.library_updated,
         }
         return render(text, data)
@@ -921,7 +990,7 @@ def eject_ipod() -> Annotated[CallToolResult, EjectResult]:
     When to use: after a successful sync or scrobble session, or any
     time the user says "eject", "safely disconnect", "unmount the iPod".
     """
-    with open_session() as (cfg, _db):
+    with _device_operation(), open_session() as (cfg, _db):
         try:
             data = actions.eject_ipod(cfg)
             return render("iPod ejected — safe to unplug.", data)
