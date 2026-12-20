@@ -134,6 +134,25 @@ def test_refuse_ambiguous_removal_without_writing(device, monkeypatch):
     assert len(read_device(cfg)[0]) == 2
 
 
+@pytest.mark.parametrize("operation", ["diff", "add", "remove"])
+def test_one_unnumbered_device_track_cannot_stand_for_two_local_discs(
+    device, monkeypatch, operation
+):
+    cfg, db, paths = device
+    seed(cfg, [0])
+    write = Mock(return_value=True)
+    monkeypatch.setattr(sync, "write_ipod_db", write)
+    run = {
+        "diff": lambda: actions.compute_diff(cfg, db, "Mix"),
+        "add": lambda: actions.add_tracks_to_ipod(cfg, db, paths),
+        "remove": lambda: actions.remove_tracks_from_ipod(cfg, db, paths[:1]),
+    }[operation]
+    with pytest.raises(actions.AmbiguousTrackError):
+        run()
+    write.assert_not_called()
+    assert len(read_device(cfg)[0]) == 1
+
+
 def test_removal_refuses_to_count_unconfirmed_changes(device, monkeypatch):
     cfg, db, paths = device
     seed(cfg, [1])
@@ -269,11 +288,78 @@ def test_merge_stops_when_dataset_or_playlist_cannot_be_preserved(device, monkey
     for data in (
         {},
         {"mhlt": [], "mhlp_smart": [{"Title": "Unrelated"}]},
+        {"mhlt": [], "mhlp": [{"Title": "Broken", "isSmartPlaylist": True}]},
         {"mhlt": [], "mhlp": [{"Title": "Other", "items": [{"trackID": 7}]}]},
     ):
         monkeypatch.setattr(ipod, "read_ipod", lambda _, data=data: data)
         assert not sync.write_ipod_db(cfg.ipod_mount, copied)
     writer.assert_not_called()
+
+
+def test_sync_preserves_playlist_rules_and_device_categories(device):
+    from clickwheel.ipod.itunesdb_writer.mhod_spl_writer import (
+        SmartPlaylistPrefs,
+        SmartPlaylistRule,
+        SmartPlaylistRules,
+    )
+
+    cfg, db, _ = device
+    track = TrackInfo(
+        title="Another",
+        artist="A",
+        album="B",
+        dbid=222,
+        location=":iPod_Control:Music:F01:old.mp3",
+    )
+    mix = PlaylistInfo(
+        name="Favorites",
+        playlist_id=111,
+        track_ids=[222],
+        sortorder=3,
+        smart_prefs=SmartPlaylistPrefs(check_limits=True, limit_value=7),
+        smart_rules=SmartPlaylistRules(
+            conjunction="OR", rules=[SmartPlaylistRule(string_value="Another")]
+        ),
+    )
+    category = PlaylistInfo(
+        name="Music",
+        playlist_id=333,
+        master=True,
+        mhsd5_type=1,
+        smart_prefs=SmartPlaylistPrefs(),
+        smart_rules=SmartPlaylistRules(
+            rules=[SmartPlaylistRule(field_id=0x3C, action_id=1, from_value=1)]
+        ),
+    )
+    assert write_itunesdb(
+        str(cfg.ipod_mount),
+        [track],
+        playlists=[mix],
+        smart_playlists=[category],
+        backup=False,
+    )
+    before = ipod.read_ipod(cfg.ipod_mount)
+    assert ipod.get_ipod_playlists(before)[0]["is_smart"]
+    assert actions.sync_playlist(cfg, db, "Mix").library_updated
+    after = ipod.read_ipod(cfg.ipod_mount)
+    for key, name in (("mhlp", "Favorites"), ("mhlp_smart", "Music")):
+        old = next(p for p in before[key] if p["Title"] == name)
+        new = next(p for p in after[key] if p["Title"] == name)
+        for field in (
+            "playlistID",
+            "isMaster",
+            "sortOrder",
+            "mhsd5Type",
+            "smartPlaylistData",
+            "smartPlaylistRules",
+            "rawMhod100",
+        ):
+            assert new[field] == old[field]
+    tracks = {t["trackID"]: t["dbid"] for t in ipod.get_ipod_tracks(after)}
+    favorites = next(
+        p for p in ipod.get_ipod_playlists(after) if p["name"] == "Favorites"
+    )
+    assert [tracks[tid] for tid in favorites["item_track_ids"]] == [222]
 
 
 def test_cancelled_copy_preserves_existing_files_and_database(device, monkeypatch):

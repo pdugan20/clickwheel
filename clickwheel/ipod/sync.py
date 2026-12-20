@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import tempfile
 import shutil
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -13,6 +13,7 @@ from clickwheel.ipod.itunesdb_writer import TrackInfo, write_itunesdb
 
 if TYPE_CHECKING:
     from clickwheel.actions import IpodPlaylistSpec
+    from clickwheel.ipod.itunesdb_writer.mhyp_writer import PlaylistInfo
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +198,57 @@ def _existing_track_to_trackinfo(t: dict) -> TrackInfo:
     )
 
 
+def _existing_playlist_info(raw: dict, dbids: list[int]) -> "PlaylistInfo":
+    """Restore playlist identity, settings and rules from the parsed database."""
+    from base64 import b64decode
+
+    from clickwheel.ipod.itunesdb_writer.mhyp_writer import PlaylistInfo
+    from clickwheel.ipod.itunesdb_writer.mhod_spl_writer import (
+        prefs_from_parsed,
+        rules_from_parsed,
+    )
+
+    source = raw["source"]
+
+    def blob(key: str) -> bytes | None:
+        # mhbd_parser encodes byte fields for JSON after parsing the chunks.
+        value = source.get(key)
+        return b64decode(value, validate=True) if isinstance(value, str) else value
+
+    info = PlaylistInfo(
+        name=raw["name"],
+        track_ids=dbids,
+        playlist_id=source.get("playlistID"),
+        master=bool(source.get("isMaster")),
+        sortorder=source.get("sortOrder", 0),
+        podcast_flag=source.get("podcastFlag", 0),
+        group_flag=source.get("groupFlag", 0),
+        mhsd5_type=source.get("mhsd5Type", 0),
+        raw_mhod100=blob("rawMhod100"),
+        raw_mhod102=blob("rawMhod102"),
+    )
+    if raw["is_smart"]:
+        prefs = source["smartPlaylistData"]
+        rules = source["smartPlaylistRules"]
+        if (
+            not isinstance(prefs, dict)
+            or "liveUpdate" not in prefs
+            or not isinstance(rules, dict)
+            or "error" in rules
+            or not isinstance(rules.get("rules"), list)
+            or rules.get("ruleCount") != len(rules["rules"])
+            or any(
+                not isinstance(r, dict) or "warning" in r
+                or "fieldID" not in r or "actionID" not in r
+                for r in rules["rules"]
+            )
+        ):
+            raise ValueError("Incomplete smart playlist rules")
+        info.smart_prefs = prefs_from_parsed(prefs)
+        info.smart_rules = rules_from_parsed(rules)
+    return info
+
+
 def write_ipod_db(
     ipod_mount: Path,
     copied_tracks: list[tuple[dict, str]],
@@ -295,7 +347,7 @@ def write_ipod_db(
             if not isinstance(ipod_db.get("mhlt"), list) and not existing_tracks:
                 logger.error("Missing track list in iTunesDB")
                 return False
-            existing_playlists = get_ipod_playlists(ipod_db)
+            existing_playlists = get_ipod_playlists(ipod_db, for_write=True)
             for t in existing_tracks:
                 loc = t.get("location") or ""
                 if loc in new_locations:
@@ -364,14 +416,17 @@ def write_ipod_db(
     )
     drop_names = remove_playlist_names or set()
     preserved_playlist_infos: list[PlaylistInfo] = []
+    categories: list[PlaylistInfo] = []
     for raw in existing_playlists:
         name = raw.get("name") or ""
-        if name in drop_names:
+        source = raw["source"]
+        master = bool(source.get("isMaster"))
+        if not master and name in drop_names:
             continue
-        if raw.get("is_smart"):
-            logger.error("Cannot safely preserve the rules for smart playlist %r", name)
-            return False
-        if name in new_names:
+        if not master and name in new_names:
+            if raw["is_smart"]:
+                logger.error("Cannot overwrite smart playlist %r", name)
+                return False
             continue
         dbids = []
         if raw.get("track_count") != len(raw.get("item_track_ids", [])):
@@ -385,9 +440,15 @@ def write_ipod_db(
                 logger.error("Could not preserve a track in playlist %r", name)
                 return False
             dbids.append(dbid)
-        preserved_playlist_infos.append(
-            PlaylistInfo(name=name, track_ids=dbids)
-        )
+        try:
+            info = _existing_playlist_info(raw, dbids)
+        except (TypeError, ValueError, KeyError):
+            logger.exception("Cannot safely preserve playlist %r", name)
+            return False
+        if raw["dataset5"]:
+            categories.append(info)
+        else:
+            preserved_playlist_infos.append(info)
 
     all_playlists = new_playlist_infos + preserved_playlist_infos
 
@@ -397,6 +458,7 @@ def write_ipod_db(
             tracks=track_infos,
             pc_file_paths=pc_file_paths if pc_file_paths else None,
             playlists=all_playlists if all_playlists else None,
+            smart_playlists=categories or None,
             require_artwork=bool(artwork_sources),
         )
     except Exception:

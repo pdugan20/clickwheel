@@ -1765,10 +1765,15 @@ def _numbers(track: dict) -> tuple[int, int]:
     )
 
 
+def _same_numbers(left: tuple[int, int], right: tuple[int, int]) -> bool:
+    return all(not a or not b or a == b for a, b in zip(left, right, strict=True))
+
+
 class _Recordings:
     """Match tags from either SQLite or the iPod, tolerating absent numbers."""
 
-    def __init__(self, tracks: list[dict]) -> None:
+    def __init__(self, tracks: list[dict], db: Database | None = None) -> None:
+        self.db = db
         self.by_title: dict[tuple[str, str, str], list[dict]] = {}
         for track in tracks:
             self.by_title.setdefault(_track_key(track), []).append(track)
@@ -1779,17 +1784,35 @@ class _Recordings:
         matches = [
             candidate
             for candidate in available
-            if all(
-                not a or not b or a == b
-                for a, b in zip(numbers, _numbers(candidate), strict=True)
-            )
+            if _same_numbers(numbers, _numbers(candidate))
         ]
-        if len(matches) > 1:
+        if len(matches) > 1 or (matches and self._ambiguous_local(track, matches[0])):
             raise AmbiguousTrackError(
                 f"Ambiguous iPod recording for '{track.get('title')}'. "
                 "Check the disc and track numbers before trying again."
             )
         return matches[0] if matches else None
+
+    def _ambiguous_local(self, track: dict, device: dict) -> bool:
+        # A single device match with missing numbers could stand for either
+        # of two distinct local recordings, even on a single-path removal.
+        local = _numbers(track)
+        remote = _numbers(device)
+        if self.db is None or not any(
+            a and not b for a, b in zip(local, remote, strict=True)
+        ):
+            return False
+        rows = self.db.conn.execute(
+            "SELECT disc_number, track_number FROM tracks WHERE artist IS ? "
+            "AND album IS ? AND title IS ? AND missing_since IS NULL "
+            "AND format IS NOT 'flac'",
+            (track.get("artist"), track.get("album"), track.get("title")),
+        )
+        for row in rows:
+            other = (row["disc_number"] or 0, row["track_number"] or 0)
+            if _same_numbers(remote, other) and not _same_numbers(local, other):
+                return True
+        return False
 
 
 def _require_playable(tracks: list[dict]) -> None:
@@ -1812,7 +1835,7 @@ def compute_diff(cfg: Config, db: Database, playlist_name: str) -> Diff:
     playlist_tracks = _nonempty_playlist(db, playlist_name)
     _require_playable(playlist_tracks)
     ipod_tracks = read_ipod_track_list(ipod_db)
-    index = _Recordings(ipod_tracks)
+    index = _Recordings(ipod_tracks, db)
     pairs = [(t, index.match(t)) for t in playlist_tracks]
     matched = [found for _, found in pairs if found is not None]
     matched_ids = {id(t) for t in matched}
@@ -2041,7 +2064,7 @@ def sync_playlist(
         track_id_to_record = {t.get("trackID"): t for t in existing_tracks}
         # Keep the device order, but use the local record (including its
         # source path) for overlapping tracks so they can receive artwork.
-        index = _Recordings(existing_tracks)
+        index = _Recordings(existing_tracks, db)
         local: dict[tuple, dict] = {}
         for record in playlist_tracks:
             match = index.match(record)
@@ -2149,7 +2172,7 @@ def add_tracks_to_ipod(
 
     _require_playable(tracks)
     _check_cancelled(cancelled)
-    index = _Recordings(get_ipod_tracks(require_ipod(cfg)))
+    index = _Recordings(get_ipod_tracks(require_ipod(cfg)), db)
     to_add = [t for t in tracks if index.match(t) is None]
     copied, failed = _copy_tracks(cfg, to_add, on_event, cancelled)
     result = SyncResult(
@@ -2243,7 +2266,7 @@ def remove_tracks_from_ipod(
             "Mount the share before removing tracks."
         )
 
-    index = _Recordings(get_ipod_tracks(require_ipod(cfg)))
+    index = _Recordings(get_ipod_tracks(require_ipod(cfg)), db)
     matched: list[dict] = []
     not_matched: list[str] = []
     for path in dict.fromkeys(paths):
