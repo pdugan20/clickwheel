@@ -729,9 +729,9 @@ def test_setup_uv_and_node_select_exact_tool_versions() -> None:
                 if uses.startswith("actions/setup-node@"):
                     version = step.get("with", {}).get("node-version")
                     version_file = step.get("with", {}).get("node-version-file")
-                    assert version == "22.23.1" or version_file == ".nvmrc"
+                    assert version == "26.15.1" or version_file == ".nvmrc"
 
-    assert (ROOT / ".nvmrc").read_text().strip() == "22.23.1"
+    assert (ROOT / ".nvmrc").read_text().strip() == "26.15.1"
 
 
 def test_markdownlint_excludes_generated_and_internal_documents_consistently() -> None:
