@@ -29,12 +29,12 @@ transparent favicon at every size. Deep links still forward to the docs.
 1. **Remove the existing Cloudflare Redirect Rule** for
    `clickwheel.fm → docs.clickwheel.fm` (Rules → Redirect Rules). The
    worker route would otherwise never run.
-2. Deploy the worker:
+2. Deploy the worker. `npm run deploy` type checks it first:
 
    ```bash
    cd apex-worker
    npm install
-   npx wrangler deploy
+   npm run deploy
    ```
 
    The route `clickwheel.fm/*` is configured in `wrangler.toml`.

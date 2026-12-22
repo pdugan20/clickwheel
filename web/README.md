@@ -85,8 +85,10 @@ root before `make build-web` so your local builds match CI's bytes.
 
 ## Lint stack
 
-- **TypeScript** strict mode (`tsc --noEmit`) — caught by `npm run typecheck`
-  and the `tsc (web bundles)` pre-commit hook.
+- **TypeScript 7** strict mode — caught by `npm run typecheck`
+  and the `tsc (web bundles)` pre-commit hook. It's installed as `typescript7`.
+  The `typescript` package stays on 6 for `typescript-eslint`, which needs a
+  version below 6.1.
 - **ESLint 9** flat config — `typescript-eslint` recommended +
   `eslint-plugin-react` + `eslint-plugin-react-hooks` + `eslint-config-prettier`.
 - **Prettier 3** — single quote, trailing comma, 88 char line. Format on
