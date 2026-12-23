@@ -88,12 +88,18 @@ repos:
         language: system
         entry: tools/ci/node_modules/.bin/prettier --write
         types_or: [json, yaml, markdown, ts, tsx, javascript]
-        exclude: '^(clickwheel/mcp/_ui_bundles\.py|web/dist/|clickwheel/ipod/)'
+        exclude: '^(clickwheel/mcp/_ui_bundles\.py|web/|clickwheel/ipod/)'
 
   - repo: local
     hooks:
-      - id: eslint-web
-        name: ESLint (web bundles)
+      - id: oxfmt-web
+        name: Oxfmt (web bundles)
+        language: system
+        entry: bash -c 'cd web && npm run --silent format'
+        files: '^web/.*\.(ts|tsx|js|mjs|json|html|css|md)$'
+        pass_filenames: false
+      - id: oxlint-web
+        name: Oxlint (web bundles)
         language: system
         entry: bash -c 'cd web && npm run --silent lint -- --max-warnings=0'
         files: '^web/.*\.(ts|tsx|js|mjs)$'

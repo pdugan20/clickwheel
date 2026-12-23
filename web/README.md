@@ -17,7 +17,7 @@ bundle drifts from the source.
 web/
   package.json              # React 19, Vite 5, ext-apps SDK
   vite.config.ts            # used by the inline-bundles script
-  eslint.config.js          # flat-config: tseslint + react + react-hooks
+  .oxlintrc.json            # Oxlint rules: TypeScript, React and hooks
   tsconfig.json
   components/               # reusable UI primitives (CapacityBar, StatGrid, ...)
   lib/                      # shared style helpers (rootStyle, ...)
@@ -34,7 +34,7 @@ web/
 make dev-web              # opens http://localhost:5174/workbench/ — HMR
                           # while you edit bundles + components
 make build-web            # rebuild bundles + regenerate the Python module
-make lint-web             # eslint --max-warnings=0 + tsc --noEmit
+make lint-web             # Oxlint + tsc --noEmit
 make format-web           # prettier --write
 ```
 
@@ -86,13 +86,10 @@ root before `make build-web` so your local builds match CI's bytes.
 ## Lint stack
 
 - **TypeScript 7** strict mode — caught by `npm run typecheck`
-  and the `tsc (web bundles)` pre-commit hook. It's installed as `typescript7`.
-  The `typescript` package stays on 6 for `typescript-eslint`, which needs a
-  version below 6.1.
-- **ESLint 9** flat config — `typescript-eslint` recommended +
-  `eslint-plugin-react` + `eslint-plugin-react-hooks` + `eslint-config-prettier`.
-- **Prettier 3** — single quote, trailing comma, 88 char line. Format on
-  save with the `Prettier` extension or `make format-web`.
+  and the `tsc (web bundles)` pre-commit hook.
+- **Oxlint** — TypeScript, React and hooks rules in `.oxlintrc.json`.
+- **Oxfmt** — single quote, 80 char line, settings in `.oxfmtrc.json`. Format on save with the
+  `Oxc` extension or `make format-web`.
 
 All three run in pre-commit (`.pre-commit-config.yaml`) and in CI
 (`.github/workflows/ci.yml`).

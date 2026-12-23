@@ -173,10 +173,10 @@ jobs:
       - name: Type-check
         working-directory: web
         run: npm run typecheck
-      - name: ESLint
+      - name: Oxlint
         working-directory: web
         run: npm run lint -- --max-warnings=0
-      - name: Prettier (web/)
+      - name: Oxfmt (web/)
         working-directory: web
         run: npm run format:check
 
