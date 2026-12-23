@@ -16,7 +16,7 @@ CI rebuilds the bundles and fails if the checked-in `_ui_bundles.py` drifts from
 make dev-web        # http://localhost:5174/workbench/ — live preview with fixtures
 # edit web/<bundle>.tsx, components/, lib/...
 make build-web      # rebuild bundles + regenerate the Python module
-make lint-web       # eslint + tsc
+make lint-web       # Oxlint + tsc
 ```
 
 The workbench plays the host side of the MCP Apps protocol against your bundle: responds to `ui/initialize`, pushes mock `tool-result` notifications carrying fixture data, optionally simulates `state://clickwheel/sync-progress` for live-progress bundles. Vite HMR re-mounts the bundle on every save.
