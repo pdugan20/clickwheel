@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 This project uses [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [0.20.3](https://github.com/pdugan20/clickwheel/compare/v0.20.2...v0.20.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* **deps:** update web vite to 6.4.6 ([#230](https://github.com/pdugan20/clickwheel/issues/230)) ([8c97e68](https://github.com/pdugan20/clickwheel/commit/8c97e6807c4883e9aacbabb9c71fe7439b830877))
+
 ## [0.20.2](https://github.com/pdugan20/clickwheel/compare/v0.20.1...v0.20.2) (2026-12-20)
 
 
