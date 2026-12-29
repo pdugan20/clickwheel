@@ -454,7 +454,9 @@ def test_ci_npm_tools_and_security_overrides_are_integrity_locked() -> None:
 
 
 def test_ci_npm_lifecycle_scripts_are_disabled_and_asserted() -> None:
-    assert (ROOT / "tools" / "ci" / ".npmrc").read_text() == "ignore-scripts=true\n"
+    npmrc = (ROOT / "tools" / "ci" / ".npmrc").read_text().splitlines()
+    settings = [line for line in npmrc if line and not line.startswith("#")]
+    assert settings == ["ignore-scripts=true", "min-release-age=3"]
 
     setup = load_yaml(ROOT / ".github" / "actions" / "setup-ci-tools" / "action.yml")
     install_step = setup["runs"]["steps"][-1]
